@@ -9,12 +9,14 @@ export interface User {
   country?: string
   createdAt: string
   role: UserRole
+  tokenVersion?: number
 }
 
 export interface UserWithHash extends User {
   passwordHash: string
   recoveryToken?: string
   recoveryExpiry?: string
+  tokenVersion?: number
 }
 
 export interface AuthState {

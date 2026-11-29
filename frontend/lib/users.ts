@@ -1,27 +1,31 @@
 import fs from 'fs'
-import path from 'path'
-import bcrypt from 'bcryptjs'   // kept for createUser / verifyPassword
+import bcrypt from 'bcryptjs'
 import { randomUUID } from 'crypto'
 import type { UserWithHash } from '@/types'
-
-const DATA_DIR = path.join(process.cwd(), 'data')
-const USERS_FILE = path.join(DATA_DIR, 'users.json')
+import { USERS_FILE, atomicWriteFileSync, ensureDataDir } from '@/lib/dataDir'
 
 // Recovery tokens expire after 15 minutes
 const RECOVERY_TTL_MS = 15 * 60 * 1000
+const BCRYPT_ROUNDS = 12
 
-function ensureDataDir() {
-  if (!fs.existsSync(DATA_DIR)) {
-    fs.mkdirSync(DATA_DIR, { recursive: true })
-  }
+let writeQueue: Promise<unknown> = Promise.resolve()
+
+export function withUsersLock<T>(fn: () => Promise<T> | T): Promise<T> {
+  const next = writeQueue.then(fn, fn)
+  writeQueue = next.then(
+    () => undefined,
+    () => undefined
+  )
+  return next
 }
 
-/** Normalize legacy records that pre-date the role field. */
+/** Normalize legacy records that pre-date the role/tokenVersion fields. */
 function normalize(users: UserWithHash[]): UserWithHash[] {
-  return users.map((u, i) => {
-    if (u.role) return u
-    return { ...u, role: i === 0 ? 'admin' : 'user' }
-  })
+  return users.map((u, i) => ({
+    ...u,
+    role: u.role || (i === 0 ? 'admin' : 'user'),
+    tokenVersion: typeof u.tokenVersion === 'number' ? u.tokenVersion : 0,
+  }))
 }
 
 export function readUsers(): UserWithHash[] {
@@ -43,7 +47,7 @@ export function needsSetup(): boolean {
 
 export function writeUsers(users: UserWithHash[]): void {
   ensureDataDir()
-  fs.writeFileSync(USERS_FILE, JSON.stringify(users, null, 2))
+  atomicWriteFileSync(USERS_FILE, JSON.stringify(users, null, 2), 0o600)
 }
 
 export function findUserByEmail(email: string): UserWithHash | undefined {
@@ -66,57 +70,82 @@ export async function createUser(data: {
   firstName: string
   lastName: string
   country?: string
+  role?: 'admin' | 'user'
 }): Promise<UserWithHash> {
-  const users = readUsers()
-  // First user ever becomes admin; all subsequent are regular users
-  const role = users.length === 0 ? 'admin' : 'user'
-  const passwordHash = await bcrypt.hash(data.password, 10)
-  const newUser: UserWithHash = {
-    id: randomUUID(),
-    email: data.email,
-    passwordHash,
-    firstName: data.firstName,
-    lastName: data.lastName,
-    ...(data.country ? { country: data.country } : {}),
-    createdAt: new Date().toISOString(),
-    role,
-  }
-  users.push(newUser)
-  writeUsers(users)
-  return newUser
+  const passwordHash = await bcrypt.hash(data.password, BCRYPT_ROUNDS)
+  return withUsersLock(() => {
+    const users = readUsers()
+    if (users.some((u) => u.email.toLowerCase() === data.email.toLowerCase())) {
+      throw new Error('DUPLICATE_EMAIL')
+    }
+    const role = users.length === 0 ? 'admin' : data.role || 'user'
+    const newUser: UserWithHash = {
+      id: randomUUID(),
+      email: data.email,
+      passwordHash,
+      firstName: data.firstName,
+      lastName: data.lastName,
+      ...(data.country ? { country: data.country } : {}),
+      createdAt: new Date().toISOString(),
+      role,
+      tokenVersion: 0,
+    }
+    users.push(newUser)
+    writeUsers(users)
+    return newUser
+  })
+}
+
+export async function updateUserPassword(userId: string, newPassword: string): Promise<UserWithHash | null> {
+  const passwordHash = await bcrypt.hash(newPassword, BCRYPT_ROUNDS)
+  return withUsersLock(() => {
+    const users = readUsers()
+    const idx = users.findIndex((u) => u.id === userId)
+    if (idx === -1) return null
+    users[idx].passwordHash = passwordHash
+    users[idx].tokenVersion = (users[idx].tokenVersion ?? 0) + 1
+    writeUsers(users)
+    return users[idx]
+  })
 }
 
 export async function verifyPassword(plain: string, hash: string): Promise<boolean> {
   return bcrypt.compare(plain, hash)
 }
 
-export function stripHash(user: UserWithHash): Omit<UserWithHash, 'passwordHash' | 'recoveryToken' | 'recoveryExpiry'> {
+export function stripHash(
+  user: UserWithHash
+): Omit<UserWithHash, 'passwordHash' | 'recoveryToken' | 'recoveryExpiry'> {
   const { passwordHash: _, recoveryToken: __, recoveryExpiry: ___, ...rest } = user
   return rest
 }
 
 // ── Recovery token helpers ────────────────────────────────────────────────────
 
-export function generateRecoveryToken(userId: string): string {
-  const users = readUsers()
-  const user = users.find((u) => u.id === userId)
-  if (!user) throw new Error('User not found')
+export async function generateRecoveryToken(userId: string): Promise<string> {
+  return withUsersLock(() => {
+    const users = readUsers()
+    const user = users.find((u) => u.id === userId)
+    if (!user) throw new Error('User not found')
 
-  const token = randomUUID()
-  user.recoveryToken = token
-  user.recoveryExpiry = new Date(Date.now() + RECOVERY_TTL_MS).toISOString()
-  writeUsers(users)
-  return token
+    const token = randomUUID()
+    user.recoveryToken = token
+    user.recoveryExpiry = new Date(Date.now() + RECOVERY_TTL_MS).toISOString()
+    writeUsers(users)
+    return token
+  })
 }
 
-export function consumeRecoveryToken(token: string): UserWithHash | null {
-  const users = readUsers()
-  const user = users.find((u) => u.recoveryToken === token)
-  if (!user || !user.recoveryExpiry) return null
-  if (new Date(user.recoveryExpiry) < new Date()) return null  // expired
+export async function consumeRecoveryToken(token: string): Promise<UserWithHash | null> {
+  return withUsersLock(() => {
+    const users = readUsers()
+    const user = users.find((u) => u.recoveryToken === token)
+    if (!user || !user.recoveryExpiry) return null
+    if (new Date(user.recoveryExpiry) < new Date()) return null // expired
 
-  delete user.recoveryToken
-  delete user.recoveryExpiry
-  writeUsers(users)
-  return user
+    delete user.recoveryToken
+    delete user.recoveryExpiry
+    writeUsers(users)
+    return user
+  })
 }

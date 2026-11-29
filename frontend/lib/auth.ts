@@ -1,8 +1,25 @@
 import { SignJWT, jwtVerify } from 'jose'
 import type { User } from '@/types'
 
-const AUTH_SECRET = process.env.AUTH_SECRET || 'fallback-secret-change-in-production'
-const secret = new TextEncoder().encode(AUTH_SECRET)
+const KNOWN_PLACEHOLDERS = new Set([
+  'fallback-secret-change-in-production',
+  'bunkerm-secret-please-change-in-production',
+  'build-time-placeholder',
+])
+
+function getAuthSecretBytes(): Uint8Array {
+  const raw = process.env.AUTH_SECRET?.trim() || ''
+  if (process.env.NEXT_PHASE === 'phase-production-build') {
+    return new TextEncoder().encode(raw || 'build-time-placeholder-only-for-static-build')
+  }
+  if (!raw || raw.length < 32 || KNOWN_PLACEHOLDERS.has(raw)) {
+    throw new Error(
+      'AUTH_SECRET must be set to a strong random secret (>= 32 chars) at runtime'
+    )
+  }
+  return new TextEncoder().encode(raw)
+}
+
 const TOKEN_EXPIRY = '24h'
 export const COOKIE_NAME = 'bunkerm_token'
 
@@ -13,35 +30,26 @@ export async function signToken(user: User): Promise<string> {
     firstName: user.firstName,
     lastName: user.lastName,
     role: user.role,
+    tv: user.tokenVersion ?? 0,
   })
     .setProtectedHeader({ alg: 'HS256' })
     .setIssuedAt()
     .setExpirationTime(TOKEN_EXPIRY)
-    .sign(secret)
+    .sign(getAuthSecretBytes())
 }
 
 export async function verifyToken(token: string): Promise<User | null> {
   try {
-    const { payload } = await jwtVerify(token, secret)
+    const { payload } = await jwtVerify(token, getAuthSecretBytes())
     return {
       id: payload.id as string,
       email: payload.email as string,
       firstName: payload.firstName as string,
       lastName: payload.lastName as string,
       createdAt: (payload.createdAt as string) || new Date().toISOString(),
-      role: (payload.role as 'admin' | 'user') || 'user',
+      role: payload.role === 'admin' ? 'admin' : 'user',
+      tokenVersion: typeof payload.tv === 'number' ? payload.tv : 0,
     }
-  } catch {
-    return null
-  }
-}
-
-/** Extract role from JWT without full validation (for middleware speed). */
-export function getRoleFromToken(token: string): 'admin' | 'user' | null {
-  try {
-    const [, payloadB64] = token.split('.')
-    const payload = JSON.parse(Buffer.from(payloadB64, 'base64url').toString())
-    return payload.role === 'admin' ? 'admin' : 'user'
   } catch {
     return null
   }
@@ -60,4 +68,8 @@ export function cookieOptions(maxAge?: number) {
     path: '/',
     maxAge: maxAge ?? 60 * 60 * 24, // 24h
   }
+}
+
+export function clearCookieOptions() {
+  return cookieOptions(0)
 }
