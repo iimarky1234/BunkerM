@@ -2,25 +2,33 @@
 Alert Forwarder — polls smart-anomaly for new high/critical alerts and sends
 them to the cloud via WebSocket as `anomaly_alert` messages.
 """
+
 import asyncio
 import json
 import logging
+import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
 import httpx
 
+_APP_ROOT = str(Path(__file__).resolve().parent.parent)
+if _APP_ROOT not in sys.path:
+    sys.path.insert(0, _APP_ROOT)
+
+from common.auth import get_current_api_key  # noqa: E402
+
 logger = logging.getLogger(__name__)
 
 SMART_ANOMALY_URL = "http://127.0.0.1:8100"
 CONFIG_FILE = Path("/nextjs/data/bunkerai_config.json")
-POLL_INTERVAL = 30  # seconds
+POLL_INTERVAL = 30
 FORWARD_SEVERITIES = {"high", "critical"}
 
 
 def _read_forward_enabled() -> bool:
     try:
-        cfg = json.loads(CONFIG_FILE.read_text())
+        cfg = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
         return bool(cfg.get("forward_alerts", False))
     except Exception:
         return False
@@ -30,9 +38,6 @@ class AlertForwarder:
     """Polls smart-anomaly and forwards new high/critical alerts via WebSocket."""
 
     def __init__(self, send_fn):
-        """
-        send_fn: async callable(dict) — sends a WS message dict to the cloud.
-        """
         self._send = send_fn
         self._last_seen_at: datetime | None = None
         self._task: asyncio.Task | None = None
@@ -52,8 +57,8 @@ class AlertForwarder:
                     await self._poll()
             except asyncio.CancelledError:
                 raise
-            except Exception as e:
-                logger.debug(f"AlertForwarder poll error: {e}")
+            except Exception as exc:
+                logger.debug("AlertForwarder poll error: %s", exc)
             await asyncio.sleep(POLL_INTERVAL)
 
     async def _poll(self):
@@ -61,9 +66,16 @@ class AlertForwarder:
         if self._last_seen_at:
             params["since"] = self._last_seen_at.isoformat()
 
+        headers = {}
+        api_key = get_current_api_key()
+        if api_key:
+            headers["X-API-Key"] = api_key
+
         async with httpx.AsyncClient(timeout=5.0) as client:
-            resp = await client.get(f"{SMART_ANOMALY_URL}/alerts", params=params)
-            if not resp.ok:
+            resp = await client.get(
+                f"{SMART_ANOMALY_URL}/alerts", params=params, headers=headers
+            )
+            if not resp.is_success:
                 return
             data = resp.json()
 
@@ -74,7 +86,7 @@ class AlertForwarder:
         new_max: datetime | None = None
         forwarded = 0
 
-        for alert in reversed(alerts):  # oldest first
+        for alert in reversed(alerts):
             sev = (alert.get("severity") or "").lower()
             if sev not in FORWARD_SEVERITIES:
                 continue
@@ -90,10 +102,7 @@ class AlertForwarder:
             if self._last_seen_at and created <= self._last_seen_at:
                 continue
 
-            await self._send({
-                "type": "anomaly_alert",
-                "alert": alert,
-            })
+            await self._send({"type": "anomaly_alert", "alert": alert})
             forwarded += 1
 
             if new_max is None or created > new_max:
@@ -103,4 +112,4 @@ class AlertForwarder:
             self._last_seen_at = new_max
 
         if forwarded:
-            logger.info(f"Forwarded {forwarded} anomaly alert(s) to cloud")
+            logger.info("Forwarded %d anomaly alert(s) to cloud", forwarded)

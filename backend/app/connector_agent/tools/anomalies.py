@@ -15,7 +15,7 @@ async def handle(params: dict, api_key: str) -> dict:
 
     async with httpx.AsyncClient(timeout=TIMEOUT) as client:
         resp = await client.get(
-            f"{AI_URL}/api/v1/anomalies",
+            f"{AI_URL}/anomalies",
             params=query_params,
             headers={"X-API-Key": api_key},
         )

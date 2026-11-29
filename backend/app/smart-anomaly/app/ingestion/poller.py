@@ -1,10 +1,11 @@
 import asyncio
 import logging
+from collections import OrderedDict
 from datetime import datetime, timezone
 
 import httpx
-from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.auth import get_active_api_key
 from app.config import settings
 from app.database.connection import AsyncSessionLocal
 from app.database.models import DEFAULT_TENANT_ID, MessageMetadata
@@ -13,14 +14,28 @@ from app.ingestion.schema import IngestPayload
 
 logger = logging.getLogger(__name__)
 
-# Track seen event IDs to dedup
-_seen_event_ids: set[str] = set()
+_MAX_SEEN_EVENTS = 10_000
+_seen_event_ids: OrderedDict[str, None] = OrderedDict()
+_last_seen_topics: dict[str, tuple[str, str]] = {}
+
+
+def _mark_event_seen(event_id: str) -> bool:
+    """Return True if already seen; otherwise record and cap size."""
+    if not event_id:
+        return False
+    if event_id in _seen_event_ids:
+        return True
+    _seen_event_ids[event_id] = None
+    if len(_seen_event_ids) > _MAX_SEEN_EVENTS:
+        _seen_event_ids.popitem(last=False)
+    return False
 
 
 async def poll_topics() -> None:
-    """Poll monitor-api for topic stats and ingest each topic."""
+    """Poll monitor-api for topic updates and ingest only changed messages."""
     url = f"{settings.BUNKERM_MONITOR_URL}/api/v1/topics"
-    headers = {"X-API-Key": settings.BUNKERM_API_KEY}
+    api_key = get_active_api_key()
+    headers = {"X-API-Key": api_key} if api_key else {}
 
     async with httpx.AsyncClient(timeout=10.0) as client:
         try:
@@ -39,18 +54,29 @@ async def poll_topics() -> None:
             if not topic:
                 continue
             value = str(entry.get("value", entry.get("last_value", "")))
-            ts_raw = entry.get("timestamp") or entry.get("last_seen")
+            ts_raw = str(entry.get("timestamp") or entry.get("last_seen") or "")
+
+            # Skip unchanged entries so polling doesn't duplicate stale samples every 10s
+            prev = _last_seen_topics.get(topic)
+            if prev == (ts_raw, value):
+                continue
+            _last_seen_topics[topic] = (ts_raw, value)
+
             try:
-                ts = _to_naive_utc(datetime.fromisoformat(ts_raw) if ts_raw else datetime.now(timezone.utc))
+                ts = _to_naive_utc(
+                    datetime.fromisoformat(ts_raw)
+                    if ts_raw
+                    else datetime.now(timezone.utc)
+                )
             except (ValueError, TypeError):
-                ts = datetime.utcnow()
+                ts = datetime.now(timezone.utc).replace(tzinfo=None)
 
             payload = IngestPayload(
                 topic=topic,
                 timestamp=ts,
                 value=value,
                 qos=int(entry.get("qos", 0)),
-                retain=bool(entry.get("retain", False)),
+                retain=bool(entry.get("retained", entry.get("retain", False))),
             )
             try:
                 await process_message(payload, db)
@@ -61,12 +87,13 @@ async def poll_topics() -> None:
 
 async def poll_events() -> None:
     """Poll clientlogs-api for connection events and ingest them."""
-    global _seen_event_ids
     url = f"{settings.BUNKERM_CLIENTLOGS_URL}/api/v1/events"
+    api_key = get_active_api_key()
+    headers = {"X-API-Key": api_key} if api_key else {}
 
     async with httpx.AsyncClient(timeout=10.0) as client:
         try:
-            resp = await client.get(url)
+            resp = await client.get(url, headers=headers)
             resp.raise_for_status()
             data = resp.json()
         except Exception as exc:
@@ -78,17 +105,19 @@ async def poll_events() -> None:
     async with AsyncSessionLocal() as db:
         for event in events:
             event_id = str(event.get("id", ""))
-            if event_id and event_id in _seen_event_ids:
+            if _mark_event_seen(event_id):
                 continue
-            if event_id:
-                _seen_event_ids.add(event_id)
 
             client_id = event.get("client_id", "")
             ts_raw = event.get("timestamp") or event.get("time")
             try:
-                ts = _to_naive_utc(datetime.fromisoformat(ts_raw) if ts_raw else datetime.now(timezone.utc))
+                ts = _to_naive_utc(
+                    datetime.fromisoformat(ts_raw)
+                    if ts_raw
+                    else datetime.now(timezone.utc)
+                )
             except (ValueError, TypeError):
-                ts = datetime.utcnow()
+                ts = datetime.now(timezone.utc).replace(tzinfo=None)
 
             payload = IngestPayload(
                 topic=f"$events/client/{client_id}" if client_id else "$events/client",
@@ -106,7 +135,10 @@ async def poll_events() -> None:
                     timestamp=ts,
                     raw_value=payload.value,
                     numeric_fields={},
-                    metadata_={"event_id": event_id, "event_type": event.get("event_type", "")},
+                    metadata_={
+                        "event_id": event_id,
+                        "event_type": event.get("event_type", ""),
+                    },
                 )
                 db.add(record)
                 await db.commit()

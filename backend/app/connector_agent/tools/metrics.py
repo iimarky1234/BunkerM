@@ -10,9 +10,8 @@ async def handle(params: dict, api_key: str) -> dict:
     window = params.get("window", "1h")
 
     async with httpx.AsyncClient(timeout=TIMEOUT) as client:
-        # First get entity list to validate topic exists
         resp = await client.get(
-            f"{AI_URL}/api/v1/metrics",
+            f"{AI_URL}/metrics",
             params={
                 "entity_type": "topic",
                 "entity_id": topic,
