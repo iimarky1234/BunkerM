@@ -1,33 +1,34 @@
-name: ci 
+name: docs-ci
+
 on:
   push:
     branches:
-      - master 
       - main
+
 permissions:
-  contents: write
+  contents: read
+
 jobs:
   deploy:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
-      - uses: actions/checkout@v3
+      - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      - uses: actions/setup-python@v4
+      - uses: actions/setup-python@v5
         with:
-          python-version: 3.x
-      - uses: actions/cache@v3
+          python-version: "3.12"
+      - uses: actions/cache@v4
         with:
-          key: ${{ github.ref }}
-          path: .cache
-      - run: pip install mkdocs-material
-      - run: pip install pillow cairosvg
-      - name: Debug directory structure
+          key: ${{ runner.os }}-mkdocs-${{ github.ref }}
+          path: ~/.cache/pip
+      - name: Install documentation dependencies
         run: |
-          echo "Current directory structure:"
-          ls -la
-          echo "Theme directory structure:"
-          ls -la theme/
-          echo "Theme partials directory structure:"
-          ls -la theme/partials/
-      - run: mkdocs gh-deploy --force
+          pip install --no-cache-dir \
+            mkdocs-material==9.5.49 \
+            pillow==11.1.0 \
+            cairosvg==2.7.1
+      - name: Deploy MkDocs site
+        run: mkdocs gh-deploy --force
