@@ -136,7 +136,7 @@ export default function IntegrationsPage() {
     ])
     setCloudConfig(config)
     setCloudStatus(status)
-    setForwardAlerts(Boolean(config.forward_alerts))
+    setForwardAlerts(Boolean((config as { forward_alerts?: boolean }).forward_alerts))
   }, [])
 
   const fetchSubscription = useCallback(async () => {

@@ -112,6 +112,7 @@ app = FastAPI(
 from app.alerts.router import router as alerts_router  # noqa: E402
 from app.anomaly.router import router as anomaly_router  # noqa: E402
 from app.ingestion.router import router as ingestion_router  # noqa: E402
+from app.license.feature_gate import require_feature  # noqa: E402
 from app.metrics.router import router as metrics_router  # noqa: E402
 
 auth_deps = [Depends(verify_api_key)]
@@ -124,3 +125,8 @@ app.include_router(alerts_router, dependencies=auth_deps)
 @app.get("/health")
 async def health():
     return {"status": "ok", "tier": settings.TIER}
+
+
+@app.get("/assistant/query", dependencies=auth_deps)
+async def assistant_query(_: None = require_feature("llm_assistant")):
+    return {"result": "LLM response here"}

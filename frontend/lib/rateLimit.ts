@@ -16,8 +16,8 @@ export function checkRateLimit(
   const key = `${bucket}:${identifier}`
 
   if (buckets.size > MAX_ENTRIES) {
-    for (const [k, entry] of buckets.entries()) {
-      const recent = entry.timestamps.filter((t) => t > cutoff)
+    for (const [k, entry] of Array.from(buckets.entries())) {
+      const recent = entry.timestamps.filter((t: number) => t > cutoff)
       if (recent.length === 0) {
         buckets.delete(k)
       } else {

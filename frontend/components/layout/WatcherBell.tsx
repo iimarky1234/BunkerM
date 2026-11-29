@@ -55,50 +55,51 @@ export function WatcherBell() {
   const reconnectTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
   const mountedRef = useRef(true)
 
-  function connect() {
-    if (!mountedRef.current) return
-    if (esRef.current) {
-      esRef.current.close()
-      esRef.current = null
-    }
-
-    const es = new EventSource('/api/ai/watcher-events/stream')
-    esRef.current = es
-
-    es.onmessage = (event) => {
-      if (!mountedRef.current) return
-      try {
-        const data: { events: WatcherEvent[]; initial: boolean } = JSON.parse(event.data)
-        const incoming = data.events ?? []
-        if (incoming.length === 0) return
-
-        if (data.initial) {
-          // Replace full list on initial load
-          setEvents(incoming)
-          setUnread(countUnread(incoming, getLastRead()))
-        } else {
-          // Prepend new events and trim to MAX_EVENTS
-          setEvents((prev) => {
-            const merged = [...incoming, ...prev].slice(0, MAX_EVENTS)
-            setUnread(countUnread(merged, getLastRead()))
-            return merged
-          })
-        }
-      } catch {}
-    }
-
-    es.onerror = () => {
-      es.close()
-      esRef.current = null
-      if (!mountedRef.current) return
-      // Reconnect after 5 s
-      if (reconnectTimer.current) clearTimeout(reconnectTimer.current)
-      reconnectTimer.current = setTimeout(connect, 5000)
-    }
-  }
-
   useEffect(() => {
     mountedRef.current = true
+
+    function connect() {
+      if (!mountedRef.current) return
+      if (esRef.current) {
+        esRef.current.close()
+        esRef.current = null
+      }
+
+      const es = new EventSource('/api/ai/watcher-events/stream')
+      esRef.current = es
+
+      es.onmessage = (event) => {
+        if (!mountedRef.current) return
+        try {
+          const data: { events: WatcherEvent[]; initial: boolean } = JSON.parse(event.data)
+          const incoming = data.events ?? []
+          if (incoming.length === 0) return
+
+          if (data.initial) {
+            // Replace full list on initial load
+            setEvents(incoming)
+            setUnread(countUnread(incoming, getLastRead()))
+          } else {
+            // Prepend new events and trim to MAX_EVENTS
+            setEvents((prev) => {
+              const merged = [...incoming, ...prev].slice(0, MAX_EVENTS)
+              setUnread(countUnread(merged, getLastRead()))
+              return merged
+            })
+          }
+        } catch {}
+      }
+
+      es.onerror = () => {
+        es.close()
+        esRef.current = null
+        if (!mountedRef.current) return
+        // Reconnect after 5 s
+        if (reconnectTimer.current) clearTimeout(reconnectTimer.current)
+        reconnectTimer.current = setTimeout(connect, 5000)
+      }
+    }
+
     connect()
     return () => {
       mountedRef.current = false

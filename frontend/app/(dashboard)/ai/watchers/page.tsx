@@ -159,7 +159,7 @@ export default function WatchersPage() {
           <Eye className="h-10 w-10 mx-auto mb-2 opacity-20" />
           <p>No active watchers.</p>
           <p className="text-xs mt-1 opacity-70">
-            Try asking BunkerAI: "Alert me when temperature exceeds 30°C"
+            Try asking BunkerAI: &ldquo;Alert me when temperature exceeds 30°C&rdquo;
           </p>
         </div>
       ) : (
@@ -176,7 +176,7 @@ export default function WatchersPage() {
                     <Badge variant="outline" className="text-xs">cooldown {w.cooldown_seconds}s</Badge>
                   )}
                 </div>
-                <p className="text-xs text-muted-foreground italic truncate">"{w.response_template}"</p>
+                <p className="text-xs text-muted-foreground italic truncate">&ldquo;{w.response_template}&rdquo;</p>
                 <p className="text-xs text-muted-foreground">
                   Last fired: {timeAgo(w.last_fired_at)} &middot; {w.fire_count}× total
                 </p>

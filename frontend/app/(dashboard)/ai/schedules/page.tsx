@@ -161,7 +161,7 @@ export default function SchedulesPage() {
           <Clock className="h-10 w-10 mx-auto mb-2 opacity-20" />
           <p>No scheduled actions yet.</p>
           <p className="text-xs mt-1 opacity-70">
-            Try asking BunkerAI: "Turn on pump every day at 6am"
+            Try asking BunkerAI: &ldquo;Turn on pump every day at 6am&rdquo;
           </p>
         </div>
       ) : (

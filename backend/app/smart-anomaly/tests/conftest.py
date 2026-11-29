@@ -1,6 +1,10 @@
 import asyncio
-import uuid
+import os
 from collections.abc import AsyncGenerator
+
+TEST_API_KEY = "test-smart-anomaly-api-key-0123456789"
+os.environ.setdefault("BUNKERM_API_KEY", TEST_API_KEY)
+os.environ.setdefault("API_KEY_FILE", "/nonexistent-test-key-file")
 
 import pytest
 import pytest_asyncio
@@ -45,7 +49,7 @@ async def db() -> AsyncGenerator[AsyncSession, None]:
 
 @pytest_asyncio.fixture
 async def client(db: AsyncSession) -> AsyncGenerator[AsyncClient, None]:
-    """AsyncClient with test DB injected via dependency override."""
+    """Authenticated AsyncClient with test DB injected via dependency override."""
     from app.database.connection import get_db
     from app.main import app
 
@@ -54,7 +58,27 @@ async def client(db: AsyncSession) -> AsyncGenerator[AsyncClient, None]:
 
     app.dependency_overrides[get_db] = override_get_db
 
-    # Disable lifespan to avoid background tasks + migrations in tests
+    async with AsyncClient(
+        transport=ASGITransport(app=app),
+        base_url="http://test",
+        headers={"X-API-Key": TEST_API_KEY},
+    ) as ac:
+        yield ac
+
+    app.dependency_overrides.clear()
+
+
+@pytest_asyncio.fixture
+async def unauth_client(db: AsyncSession) -> AsyncGenerator[AsyncClient, None]:
+    """Unauthenticated AsyncClient to verify endpoint access controls."""
+    from app.database.connection import get_db
+    from app.main import app
+
+    async def override_get_db():
+        yield db
+
+    app.dependency_overrides[get_db] = override_get_db
+
     async with AsyncClient(
         transport=ASGITransport(app=app),
         base_url="http://test",
