@@ -167,13 +167,8 @@ function validatePayload(payload: string, type: PayloadType): string | null {
 
 // ── Publish Panel ─────────────────────────────────────────────────────────────
 
-interface PublishPanelProps {
-  clients: MqttClient[]
-}
-
-function PublishPanel({ clients }: PublishPanelProps) {
+function PublishPanel() {
   const [open, setOpen] = useState(true)
-  const [selectedClient, setSelectedClient] = useState('')
   const [topic, setTopic] = useState('')
   const [payload, setPayload] = useState('')
   const [payloadType, setPayloadType] = useState<PayloadType>('RAW')
@@ -227,32 +222,15 @@ function PublishPanel({ clients }: PublishPanelProps) {
 
       {open && (
         <CardContent className="pt-0 pb-5 space-y-4">
-          {/* Row 1: Client + Topic */}
-          <div className="grid grid-cols-2 gap-4">
-            <div className="space-y-1.5">
-              <Label htmlFor="pub-client">Client</Label>
-              <Select value={selectedClient} onValueChange={setSelectedClient}>
-                <SelectTrigger id="pub-client">
-                  <SelectValue placeholder="Select a client..." />
-                </SelectTrigger>
-                <SelectContent>
-                  {clients.map((c) => (
-                    <SelectItem key={c.username} value={c.username}>
-                      {c.username}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
-            </div>
-            <div className="space-y-1.5">
-              <Label htmlFor="pub-topic">Topic</Label>
-              <Input
-                id="pub-topic"
-                placeholder="e.g. sensors/temperature"
-                value={topic}
-                onChange={(e) => setTopic(e.target.value)}
-              />
-            </div>
+          {/* Row 1: Topic */}
+          <div className="space-y-1.5">
+            <Label htmlFor="pub-topic">Topic</Label>
+            <Input
+              id="pub-topic"
+              placeholder="e.g. sensors/temperature"
+              value={topic}
+              onChange={(e) => setTopic(e.target.value)}
+            />
           </div>
 
           {/* Row 2: Payload type + QoS + Retain */}
@@ -342,16 +320,20 @@ export default function MqttExplorerPage() {
   const [topics, setTopics] = useState<MqttTopic[]>([])
   const [search, setSearch] = useState('')
   const [isLoading, setIsLoading] = useState(false)
-  const [clients, setClients] = useState<MqttClient[]>([])
   const intervalRef = useRef<ReturnType<typeof setInterval> | null>(null)
+  const hadFetchErrorRef = useRef(false)
 
   const fetchTopics = useCallback(async (showLoading = false) => {
     if (showLoading) setIsLoading(true)
     try {
       const data = await monitorApi.getTopics()
       setTopics(data.topics ?? [])
+      hadFetchErrorRef.current = false
     } catch {
-      toast.error('Failed to fetch MQTT topics')
+      if (showLoading || !hadFetchErrorRef.current) {
+        toast.error('Failed to fetch MQTT topics')
+        hadFetchErrorRef.current = true
+      }
     } finally {
       if (showLoading) setIsLoading(false)
     }
@@ -364,10 +346,6 @@ export default function MqttExplorerPage() {
       if (intervalRef.current) clearInterval(intervalRef.current)
     }
   }, [fetchTopics])
-
-  useEffect(() => {
-    dynsecApi.getClients().then(setClients).catch(() => {})
-  }, [])
 
   const filtered = search
     ? topics.filter((t) => t.topic.toLowerCase().includes(search.toLowerCase()))
@@ -400,7 +378,7 @@ export default function MqttExplorerPage() {
       </div>
 
       {/* Publish panel (accordion) */}
-      <PublishPanel clients={clients} />
+      <PublishPanel />
 
       {/* Filter bar */}
       <div className="flex items-center gap-3">

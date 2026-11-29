@@ -63,14 +63,16 @@ export function ACLDialog({ role, open, onOpenChange, onSuccess }: ACLDialogProp
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, role?.rolename])
 
-  const refreshRole = async (rolename: string) => {
+  const refreshRole = async (rolename: string): Promise<ACL[]> => {
     setLoadingRole(true)
     try {
-      // Backend returns { role: "string_name", acls: [{aclType, topic, permission, priority}] }
       const res = await dynsecApi.getRole(rolename) as { role: string; acls?: ACL[] }
-      setCurrentRole({ rolename: res.role ?? rolename, acls: res.acls ?? [] })
+      const nextAcls = res.acls ?? []
+      setCurrentRole({ rolename: res.role ?? rolename, acls: nextAcls })
+      return nextAcls
     } catch (err) {
       toast.error(err instanceof Error ? err.message : 'Failed to load role details')
+      return currentRole?.acls ?? []
     } finally {
       setLoadingRole(false)
     }
@@ -89,10 +91,8 @@ export function ACLDialog({ role, open, onOpenChange, onSuccess }: ACLDialogProp
       setAcltype('')
       setTopic('')
       setAllow('allow')
-      await refreshRole(currentRole.rolename)
-      // notify parent with updated acls so count can update
-      const updated = { rolename: currentRole.rolename, acls: currentRole.acls ?? [] }
-      onSuccess(updated.acls)
+      const nextAcls = await refreshRole(currentRole.rolename)
+      onSuccess(nextAcls)
     } catch (err) {
       toast.error(err instanceof Error ? err.message : 'Failed to add ACL')
     } finally {
@@ -107,8 +107,8 @@ export function ACLDialog({ role, open, onOpenChange, onSuccess }: ACLDialogProp
     try {
       await dynsecApi.removeRoleACL(currentRole.rolename, acl.aclType, acl.topic)
       toast.success('ACL removed successfully')
-      await refreshRole(currentRole.rolename)
-      onSuccess(currentRole.acls ?? [])
+      const nextAcls = await refreshRole(currentRole.rolename)
+      onSuccess(nextAcls)
     } catch (err) {
       toast.error(err instanceof Error ? err.message : 'Failed to remove ACL')
     } finally {

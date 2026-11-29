@@ -63,7 +63,7 @@ export default function AccountPage() {
   }
 
   const initials = user
-    ? `${user.firstName[0]}${user.lastName[0]}`.toUpperCase()
+    ? `${user.firstName?.[0] || ''}${user.lastName?.[0] || ''}`.toUpperCase() || 'U'
     : 'U'
 
   return (
@@ -93,7 +93,7 @@ export default function AccountPage() {
               <p className="text-sm text-muted-foreground">{user?.email}</p>
               <Badge variant="secondary" className="mt-1 text-xs">
                 <Shield className="h-3 w-3 mr-1" />
-                Administrator
+                {user?.role === 'admin' ? 'Administrator' : 'User'}
               </Badge>
             </div>
           </div>

@@ -248,7 +248,7 @@ function SubscriptionPage() {
     setConnectError(null)
     try {
       const config = await fetch('/api/settings/cloud-config').then(r => r.json()).catch(() => ({}))
-      if (!config.api_key) {
+      if (!config.has_api_key) {
         const setupRes = await fetch('/api/settings/cloud-setup', { method: 'POST' })
         const setupData = await setupRes.json()
         if (setupRes.status === 409 && setupData.error === 'EMAIL_ALREADY_REGISTERED') {
@@ -401,7 +401,7 @@ function SubscriptionPage() {
     setUpgrading(planId)
     try {
       const res = await subscriptionApi.subscribe(planId, window.location.href)
-      if (res.checkout_url) {
+      if (res.checkout_url && res.checkout_url.startsWith('https://')) {
         window.location.href = res.checkout_url
       } else if ((res as { detail?: string }).detail === 'EMAIL_NOT_VERIFIED') {
         toast.error('Please verify your email before subscribing. Check your inbox or click Resend.')
@@ -419,8 +419,8 @@ function SubscriptionPage() {
     setPortalLoading(true)
     try {
       const res = await subscriptionApi.getPortalUrl(window.location.href)
-      if (res.portal_url) {
-        window.open(res.portal_url, '_blank')
+      if (res.portal_url && res.portal_url.startsWith('https://')) {
+        window.open(res.portal_url, '_blank', 'noopener,noreferrer')
       } else {
         toast.error(res.error ?? 'Could not open billing portal.')
       }

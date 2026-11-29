@@ -8,7 +8,7 @@ import { Label } from '@/components/ui/label'
 import { Badge } from '@/components/ui/badge'
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from '@/components/ui/dialog'
 import { toast } from 'sonner'
-import { schedulesApi, watchersApi } from '@/lib/api'
+import { schedulesApi, subscriptionApi, watchersApi } from '@/lib/api'
 import type { ScheduledJob, Watcher } from '@/types'
 
 // ─── helpers ──────────────────────────────────────────────────────────────────
@@ -69,6 +69,7 @@ type ModalStep = 'select-type' | 'create-form'
 export default function AgentsPage() {
   const [jobs, setJobs] = useState<ScheduledJob[]>([])
   const [watchers, setWatchers] = useState<Watcher[]>([])
+  const [agentLimit, setAgentLimit] = useState<number>(COMMUNITY_AGENT_LIMIT)
   const [isLoading, setIsLoading] = useState(true)
   const [deleting, setDeleting] = useState<string | null>(null)
 
@@ -99,9 +100,20 @@ export default function AgentsPage() {
   async function load() {
     setIsLoading(true)
     try {
-      const [jRes, wRes] = await Promise.all([schedulesApi.list(), watchersApi.list()])
+      const [jRes, wRes, subRes] = await Promise.all([
+        schedulesApi.list(),
+        watchersApi.list(),
+        subscriptionApi.getSubscription().catch(() => null),
+      ])
       setJobs(jRes.jobs ?? [])
       setWatchers(wRes.watchers ?? [])
+      if (subRes && !subRes.error) {
+        setAgentLimit(
+          subRes.agents_limit === null
+            ? Infinity
+            : (subRes.agents_limit ?? COMMUNITY_AGENT_LIMIT)
+        )
+      }
     } catch {
       // agent-api unreachable — leave lists empty
     } finally {
@@ -121,7 +133,7 @@ export default function AgentsPage() {
   // ── open/close modal ──────────────────────────────────────────────────────
 
   function openModal() {
-    if (allAgents.length >= COMMUNITY_AGENT_LIMIT) {
+    if (allAgents.length >= agentLimit) {
       setUpgradeModalOpen(true)
       return
     }

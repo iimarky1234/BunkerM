@@ -53,8 +53,10 @@ export function WatcherBell() {
   const [open, setOpen] = useState(false)
   const esRef = useRef<EventSource | null>(null)
   const reconnectTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const mountedRef = useRef(true)
 
   function connect() {
+    if (!mountedRef.current) return
     if (esRef.current) {
       esRef.current.close()
       esRef.current = null
@@ -64,6 +66,7 @@ export function WatcherBell() {
     esRef.current = es
 
     es.onmessage = (event) => {
+      if (!mountedRef.current) return
       try {
         const data: { events: WatcherEvent[]; initial: boolean } = JSON.parse(event.data)
         const incoming = data.events ?? []
@@ -87,6 +90,7 @@ export function WatcherBell() {
     es.onerror = () => {
       es.close()
       esRef.current = null
+      if (!mountedRef.current) return
       // Reconnect after 5 s
       if (reconnectTimer.current) clearTimeout(reconnectTimer.current)
       reconnectTimer.current = setTimeout(connect, 5000)
@@ -94,8 +98,10 @@ export function WatcherBell() {
   }
 
   useEffect(() => {
+    mountedRef.current = true
     connect()
     return () => {
+      mountedRef.current = false
       esRef.current?.close()
       if (reconnectTimer.current) clearTimeout(reconnectTimer.current)
     }

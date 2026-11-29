@@ -79,7 +79,7 @@ export function Header({ onMenuClick }: HeaderProps) {
   const hasUpdate = versionInfo?.updateAvailable ?? false
 
   const initials = user
-    ? `${user.firstName[0]}${user.lastName[0]}`.toUpperCase()
+    ? `${user.firstName?.[0] || ''}${user.lastName?.[0] || ''}`.toUpperCase() || 'U'
     : 'U'
 
   return (
@@ -120,7 +120,7 @@ export function Header({ onMenuClick }: HeaderProps) {
             {hasUpdate && versionInfo ? (
               <>
                 <DropdownMenuItem
-                  onClick={() => window.open(versionInfo.dockerHubUrl, '_blank')}
+                  onClick={() => window.open(versionInfo.dockerHubUrl, '_blank', 'noopener,noreferrer')}
                   className="text-yellow-600 dark:text-yellow-400 flex items-center"
                 >
                   <CloudDownload className="mr-2 h-4 w-4" />

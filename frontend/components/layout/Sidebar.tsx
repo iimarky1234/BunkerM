@@ -74,7 +74,7 @@ const navGroups: NavGroup[] = [
   {
     title: 'Settings',
     items: [
-      { label: 'Broker', href: '/settings/', icon: Server },
+      { label: 'Broker', href: '/settings', icon: Server },
       { label: 'Integrations', href: '/settings/connectors', icon: Cable },
       { label: 'Annotations', href: '/ai/annotations', icon: Tag },
       { label: 'Subscription', href: '/settings/credits', icon: Sparkles },
@@ -93,16 +93,19 @@ export function Sidebar({ className, onNavClick }: SidebarProps) {
   const { user } = useAuth()
   const isAdmin = user?.role === 'admin'
 
-  const activeItem = navGroups
-    .flatMap((group) => group.items)
-    .reduce<NavItem | undefined>((best, item) => {
-      if (pathname === item.href) return item
-      if (pathname.startsWith(item.href + '/')) {
-        if (!best) return item
-        return item.href.length > best.href.length ? item : best
-      }
-      return best
-    }, undefined)
+  const allNavItems = [
+    ...navGroups.flatMap((group) => group.items),
+    ...(isAdmin ? [{ label: 'Users', href: '/admin/users', icon: UserCog }] : []),
+  ]
+
+  const activeItem = allNavItems.reduce<NavItem | undefined>((best, item) => {
+    if (pathname === item.href) return item
+    if (pathname.startsWith(item.href + '/')) {
+      if (!best) return item
+      return item.href.length > best.href.length ? item : best
+    }
+    return best
+  }, undefined)
 
   const activeHref = activeItem?.href
 

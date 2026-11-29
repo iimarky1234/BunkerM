@@ -68,29 +68,41 @@ function writeLocalLlm(userId: string, msgs: ChatMessage[]) {
 function PendingButtons({
   pending,
   userId,
+  mode,
   onConfirm,
   onCancel,
 }: {
   pending: PendingAction
   userId: string
-  onConfirm: () => void
+  mode: ChatMode
+  onConfirm: (replyText?: string) => void
   onCancel: () => void
 }) {
   const [state, setState] = useState<'idle' | 'loading' | 'done'>('idle')
 
   async function handleConfirm() {
     setState('loading')
+    let replyText: string | undefined
     try {
-      await chatApi.confirm(pending.id, userId)
+      if (mode === 'local') {
+        const res = await localLlmApi.confirm(pending.id)
+        replyText = res.reply ?? res.error
+      } else {
+        await chatApi.confirm(pending.id, userId)
+      }
     } catch {}
     setState('done')
-    onConfirm()
+    onConfirm(replyText)
   }
 
   async function handleCancel() {
     setState('loading')
     try {
-      await chatApi.cancel(pending.id, userId)
+      if (mode === 'local') {
+        await localLlmApi.cancel(pending.id)
+      } else {
+        await chatApi.cancel(pending.id, userId)
+      }
     } catch {}
     setState('done')
     onCancel()
@@ -135,11 +147,13 @@ const CONNECTOR_LABELS: Record<string, string> = {
 function MessageBubble({
   msg,
   userId,
+  mode,
   onResolvePending,
 }: {
   msg: ChatMessage
   userId: string
-  onResolvePending: (msgId: string, confirmed: boolean) => void
+  mode: ChatMode
+  onResolvePending: (msgId: string, confirmed: boolean, replyText?: string) => void
 }) {
   const isUser = msg.role === 'user'
   const showConnectorBadge = msg.connector && msg.connector !== 'webchat'
@@ -162,7 +176,8 @@ function MessageBubble({
           <PendingButtons
             pending={msg.pending}
             userId={userId}
-            onConfirm={() => onResolvePending(msg.id, true)}
+            mode={mode}
+            onConfirm={(replyText) => onResolvePending(msg.id, true, replyText)}
             onCancel={() => onResolvePending(msg.id, false)}
           />
         )}
@@ -179,10 +194,11 @@ export default function ChatPage() {
   const { user, isLoading: authLoading } = useAuth()
   const userId = user?.id ?? 'web'
 
-  const [mode, setMode] = useState<ChatMode>(() => {
-    if (typeof window !== 'undefined') return readChatMode()
-    return 'cloud'
-  })
+  const [mode, setMode] = useState<ChatMode>('cloud')
+
+  useEffect(() => {
+    setMode(readChatMode())
+  }, [])
   const [messages, setMessages] = useState<ChatMessage[]>([])
   const [input, setInput] = useState('')
   const [isSending, setIsSending] = useState(false)
@@ -319,6 +335,7 @@ export default function ChatPage() {
             role: 'assistant',
             content: result.reply ?? result.error ?? 'No response received.',
             ts: new Date().toISOString(),
+            pending: result.pending_action ?? undefined,
           },
         ])
       } catch {
@@ -373,13 +390,15 @@ export default function ChatPage() {
     }
   }
 
-  function resolvePending(msgId: string, confirmed: boolean) {
+  function resolvePending(msgId: string, confirmed: boolean, replyText?: string) {
     setMessages((prev) =>
       prev.map((m) => {
         if (m.id !== msgId) return m
         let suffix: string
         if (!confirmed) {
           suffix = '\n\n✗ Cancelled.'
+        } else if (replyText) {
+          suffix = `\n\n${replyText}`
         } else if (m.pending?.type === 'schedule') {
           suffix = `\n\n✓ Scheduled: "${m.pending.description}"`
         } else if (m.pending?.type === 'watcher') {
@@ -499,7 +518,7 @@ export default function ChatPage() {
         )}
 
         {messages.map((msg) => (
-          <MessageBubble key={msg.id} msg={msg} userId={userId} onResolvePending={resolvePending} />
+          <MessageBubble key={msg.id} msg={msg} userId={userId} mode={mode} onResolvePending={resolvePending} />
         ))}
 
         {isSending && (

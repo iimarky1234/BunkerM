@@ -18,7 +18,6 @@ interface CachedCheck {
 
 const DOCKER_HUB_IMAGE = 'bunkeriot/bunkerm'
 const DOCKER_HUB_URL = `https://hub.docker.com/r/${DOCKER_HUB_IMAGE}`
-const DOCKER_HUB_TAGS_URL = `https://hub.docker.com/v2/repositories/${DOCKER_HUB_IMAGE}/tags`
 const CACHE_KEY = 'bunkerm_version_check'
 const CACHE_DURATION_MS = 24 * 60 * 60 * 1000 // 24 hours
 const CURRENT_VERSION = process.env.NEXT_PUBLIC_CURRENT_VERSION || 'v2.0.0'
@@ -48,14 +47,12 @@ export function useVersionCheck() {
       let data: { results?: { name: string }[] } | null = null
 
       try {
-        const corsProxy = 'https://api.allorigins.win/raw?url='
-        const encodedUrl = encodeURIComponent(DOCKER_HUB_TAGS_URL)
-        const response = await fetch(`${corsProxy}${encodedUrl}`)
+        const response = await fetch('/api/version')
         if (response.ok) {
           data = await response.json()
         }
       } catch {
-        // CORS proxy failed, try cached data
+        // Server version route unreachable; fall back to local cache
       }
 
       if (!data) {
@@ -145,7 +142,6 @@ export function useVersionCheck() {
     checkForUpdates()
   }, [checkForUpdates])
 
-  // Periodic check
   useEffect(() => {
     const interval = setInterval(checkForUpdates, CACHE_DURATION_MS)
     return () => clearInterval(interval)

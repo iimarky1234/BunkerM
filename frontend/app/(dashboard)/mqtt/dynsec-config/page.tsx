@@ -65,11 +65,19 @@ export default function DynSecJsonPage() {
       const formData = new FormData()
       const blob = new Blob([JSON.stringify(parsed, null, 2)], { type: 'application/json' })
       formData.append('file', blob, 'dynsec.json')
-      await configApi.importDynSecJson(formData)
+      const res = await configApi.importDynSecJson(formData)
+      if (!res.ok) {
+        const errText = await res.text()
+        throw new Error(errText || `HTTP ${res.status}`)
+      }
+      const result = await res.json().catch(() => ({ success: true }))
+      if (result.success === false) {
+        throw new Error(result.message || 'Failed to import configuration')
+      }
       setOriginal(json)
       toast.success('DynSec configuration imported successfully')
-    } catch {
-      toast.error('Failed to import configuration')
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Failed to import configuration')
     } finally {
       setIsSaving(false)
     }

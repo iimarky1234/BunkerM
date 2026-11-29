@@ -1,6 +1,6 @@
 'use client'
 
-import { useEffect, useState, useCallback } from 'react'
+import { Fragment, useEffect, useState, useCallback } from 'react'
 import { RefreshCw, ScanLine, ChevronDown, ChevronRight } from 'lucide-react'
 import { toast } from 'sonner'
 import { Button } from '@/components/ui/button'
@@ -173,9 +173,8 @@ export default function AnomaliesPage() {
                 const cfg = ANOMALY_TYPE_CONFIG[anomaly.anomaly_type] ?? ANOMALY_TYPE_CONFIG.z_score
                 const isExpanded = expanded.has(anomaly.id)
                 return (
-                  <>
+                  <Fragment key={anomaly.id}>
                     <TableRow
-                      key={anomaly.id}
                       className="cursor-pointer hover:bg-muted/50"
                       onClick={() => toggleExpand(anomaly.id)}
                     >
@@ -211,7 +210,7 @@ export default function AnomaliesPage() {
                         </TableCell>
                       </TableRow>
                     )}
-                  </>
+                  </Fragment>
                 )
               })}
             </TableBody>

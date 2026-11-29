@@ -1,6 +1,6 @@
 'use client'
 
-import { useEffect, useState, useCallback } from 'react'
+import { Fragment, useEffect, useState, useCallback } from 'react'
 import {
   RefreshCw, BellRing, CheckCheck, AlertTriangle, Info, Zap,
   ScanLine, ChevronDown, ChevronRight, BarChart2, TrendingUp,
@@ -300,8 +300,8 @@ function AnomaliesTab() {
                 const cfg = ANOMALY_TYPE_CONFIG[anomaly.anomaly_type] ?? ANOMALY_TYPE_CONFIG.z_score
                 const isExpanded = expanded.has(anomaly.id)
                 return (
-                  <>
-                    <TableRow key={anomaly.id} className="cursor-pointer hover:bg-muted/50"
+                  <Fragment key={anomaly.id}>
+                    <TableRow className="cursor-pointer hover:bg-muted/50"
                       onClick={() => toggleExpand(anomaly.id)}>
                       <TableCell className="text-muted-foreground">
                         {isExpanded ? <ChevronDown className="h-3 w-3" /> : <ChevronRight className="h-3 w-3" />}
@@ -328,7 +328,7 @@ function AnomaliesTab() {
                         </TableCell>
                       </TableRow>
                     )}
-                  </>
+                  </Fragment>
                 )
               })}
             </TableBody>
@@ -354,11 +354,13 @@ function MetricsTab() {
     try {
       const res = await aiApi.getEntities('topic')
       setEntities(res.entities)
-      if (res.entities.length > 0 && !selectedEntity) setSelectedEntity(res.entities[0])
+      if (res.entities.length > 0) {
+        setSelectedEntity((prev) => prev || res.entities[0])
+      }
     } catch (err) {
       toast.error(err instanceof Error ? err.message : 'Failed to load entities')
     }
-  }, [selectedEntity])
+  }, [])
 
   const fetchMetrics = useCallback(async (showRefreshIndicator = false) => {
     if (!selectedEntity) return
