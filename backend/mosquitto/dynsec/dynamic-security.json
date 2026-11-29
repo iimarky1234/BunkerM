@@ -1,9 +1,9 @@
 {
 	"defaultACLAccess":	{
-		"publishClientSend":	true,
-		"publishClientReceive":	true,
-		"subscribe":	true,
-		"unsubscribe":	true
+		"publishClientSend":	false,
+		"publishClientReceive":	false,
+		"subscribe":	false,
+		"unsubscribe":	false
 	},
 	"clients":	[{
 			"username":	"bunker",

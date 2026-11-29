@@ -6,220 +6,179 @@
 # Distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND.
 #
 # app/dynsec/password_import.py
+import json
 import logging
 import os
 import re
+import secrets
 import shutil
-import subprocess
-import json
-import random
 import string
-import time
-from fastapi import APIRouter, UploadFile, File, HTTPException, Depends, Security, status
-from fastapi.security.api_key import APIKeyHeader
+import sys
 from datetime import datetime
-from typing import Optional, Dict, Any, List
+from pathlib import Path
+from typing import List
 
-# Router setup
+from fastapi import APIRouter, Depends, File, HTTPException, UploadFile, status
+
+_APP_ROOT = str(Path(__file__).resolve().parent.parent)
+if _APP_ROOT not in sys.path:
+    sys.path.insert(0, _APP_ROOT)
+
+from common.auth import verify_api_key  # noqa: E402
+from common.files import atomic_write_json, prune_backups, safe_join  # noqa: E402
+from common.mosquitto import restart_mosquitto as supervisor_restart_mosquitto  # noqa: E402
+
 router = APIRouter(tags=["password_import"])
-
-# Configure logging
 logger = logging.getLogger(__name__)
 
-# Environment variables
-API_KEY = os.getenv("API_KEY")
-MOSQUITTO_PASSWD_PATH = "/etc/mosquitto/mosquitto_passwd"
+MOSQUITTO_PASSWD_PATH = os.getenv(
+    "MOSQUITTO_PASSWD_PATH", "/etc/mosquitto/mosquitto_passwd"
+)
 DYNSEC_PATH = os.getenv("DYNSEC_PATH", "/var/lib/mosquitto/dynamic-security.json")
 UPLOAD_DIR = "/tmp/mosquitto_uploads"
+BACKUP_DIR = os.getenv("DYNSEC_BACKUP_DIR", "/var/lib/mosquitto/backups")
 
-# Security
-api_key_header = APIKeyHeader(name="X-API-Key", auto_error=True)
+os.makedirs(UPLOAD_DIR, mode=0o700, exist_ok=True)
+try:
+    os.chmod(UPLOAD_DIR, 0o700)
+except OSError:
+    pass
 
-# Create upload directory if it doesn't exist
-os.makedirs(UPLOAD_DIR, exist_ok=True)
 
-async def get_api_key(api_key_header: str = Security(api_key_header)):
-    if api_key_header != API_KEY:
-        logger.warning(f"Invalid API key attempt")
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid API Key"
-        )
-    return api_key_header
-
-def validate_mosquitto_passwd_file(file_path: str) -> tuple[bool, str, list]:
-    """
-    Validates if a file has the correct mosquitto_passwd format.
-    Returns (success, message, users)
-    """
-    users = []
+def validate_mosquitto_passwd_file(file_path: str) -> tuple[bool, str, list[str]]:
+    """Validate mosquitto_passwd format and extract usernames."""
+    users: list[str] = []
     try:
-        with open(file_path, 'r') as f:
+        with open(file_path, "r", encoding="utf-8") as f:
             lines = f.readlines()
-            
+
         if not lines:
             return False, "File is empty", []
-            
-        valid_pattern = re.compile(r'^[^:]+:\$\d+\$[^:]+$')
-        
-        for i, line in enumerate(lines):
-            line = line.strip()
-            if not line:
-                continue
-                
-            if not valid_pattern.match(line):
-                return False, f"Invalid format at line {i+1}: {line}", []
-                
-            username = line.split(':')[0]
-            users.append(username)
-            
-        return True, f"Valid mosquitto_passwd file with {len(users)} users", users
-    except Exception as e:
-        logger.error(f"Error validating mosquitto_passwd file: {str(e)}")
-        return False, f"Error reading file: {str(e)}", []
 
-def generate_random_salt(length=16):
-    """Generate a random salt for dynamic security users"""
-    return ''.join(random.choice(string.ascii_letters + string.digits) for _ in range(length))
+        valid_pattern = re.compile(r"^[A-Za-z0-9._-]+:\$\d+\$[^:\s]+$")
+        for i, line in enumerate(lines):
+            stripped = line.strip()
+            if not stripped:
+                continue
+            if not valid_pattern.match(stripped):
+                return False, f"Invalid format at line {i + 1}", []
+            users.append(stripped.split(":", 1)[0])
+
+        return True, f"Valid mosquitto_passwd file with {len(users)} users", users
+    except Exception as exc:
+        logger.error("Error validating mosquitto_passwd file: %s", exc)
+        return False, "Error reading password file", []
+
+
+def generate_random_salt(length: int = 16) -> str:
+    """Generate a cryptographically secure random salt."""
+    alphabet = string.ascii_letters + string.digits
+    return "".join(secrets.choice(alphabet) for _ in range(length))
+
 
 def update_dynsec_with_passwd_users(usernames: List[str]) -> tuple[bool, str, int]:
-    """
-    Update dynamic-security.json file with users from mosquitto_passwd
-    """
+    """Update dynamic-security.json file with users from mosquitto_passwd."""
     try:
-        # Check if dynsec file exists
         if not os.path.exists(DYNSEC_PATH):
             return False, f"Dynamic security file not found at {DYNSEC_PATH}", 0
-            
-        # Read the current dynsec file
-        with open(DYNSEC_PATH, 'r') as f:
+
+        with open(DYNSEC_PATH, "r", encoding="utf-8") as f:
             dynsec_data = json.load(f)
-            
-        # Initialize clients array if it doesn't exist
-        if 'clients' not in dynsec_data:
-            dynsec_data['clients'] = []
-            
-        # Get the current list of clients
-        current_clients = dynsec_data.get('clients', [])
-        current_usernames = {client.get('username') for client in current_clients}
-        
-        # Track added users
-        added_users = []
-        
-        # For each username from passwd file, add to dynsec if not exists
+
+        current_clients = dynsec_data.setdefault("clients", [])
+        current_usernames = {client.get("username") for client in current_clients}
+        added_users: list[str] = []
+
         for username in usernames:
             if username not in current_usernames:
-                # Create a new client entry without password
-                # Following the exact format seen in after.json
-                new_client = {
-                    "username": username,
-                    "roles": [],  # Always include an empty roles array
-                    "salt": generate_random_salt(),
-                    "iterations": 101
-                }
-                
-                # Add to clients list
-                current_clients.append(new_client)
+                current_clients.append(
+                    {
+                        "username": username,
+                        "roles": [],
+                        "salt": generate_random_salt(),
+                        "iterations": 100000,
+                    }
+                )
                 current_usernames.add(username)
                 added_users.append(username)
-                
-        # Only update the file if changes were made
+
         if added_users:
-            # Make sure we maintain the exact structure of the file
-            dynsec_data['clients'] = current_clients
-            
-            # Create a backup of the dynsec file
+            os.makedirs(BACKUP_DIR, mode=0o700, exist_ok=True)
             timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-            backup_path = f"{DYNSEC_PATH}.bak.{timestamp}"
+            backup_path = os.path.join(
+                BACKUP_DIR, f"dynamic-security.json.bak.{timestamp}"
+            )
             shutil.copy2(DYNSEC_PATH, backup_path)
-            logger.info(f"Created backup of dynamic security file at {backup_path}")
-            
-            # Write the updated dynsec file
-            with open(DYNSEC_PATH, 'w') as f:
-                json.dump(dynsec_data, f, indent="\t")
-                
-            logger.info(f"Updated dynamic security file with {len(added_users)} users: {', '.join(added_users)}")
+            os.chmod(backup_path, 0o600)
+            prune_backups(BACKUP_DIR, prefix="dynamic-security.json.bak.", keep=10)
+
+            atomic_write_json(DYNSEC_PATH, dynsec_data, mode=0o640)
+            logger.info("Updated dynamic security with %d users", len(added_users))
             return True, f"Added {len(added_users)} users to dynamic security", len(added_users)
-        else:
-            return True, "No new users to add to dynamic security", 0
-            
-    except Exception as e:
-        logger.error(f"Error updating dynamic security with passwd users: {str(e)}")
-        return False, f"Error updating dynamic security: {str(e)}", 0
+
+        return True, "No new users to add to dynamic security", 0
+    except Exception as exc:
+        logger.error("Error updating dynamic security with passwd users: %s", exc)
+        return False, "Error updating dynamic security", 0
+
 
 @router.post("/import-password-file")
 async def import_password_file(
     file: UploadFile = File(...),
-    api_key: str = Security(get_api_key)
+    api_key: str = Depends(verify_api_key),
 ):
-    """
-    Import a mosquitto_passwd file and update dynamic security
-    """
-    logger.info(f"Password file import requested: {file.filename}")
-    
-    # Create a unique filename
+    """Import a mosquitto_passwd file and update dynamic security."""
+    clean_name = os.path.basename(file.filename or "passwd")
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    temp_file_path = os.path.join(UPLOAD_DIR, f"{timestamp}_{file.filename}")
-    
     try:
-        # Save uploaded file to temporary location
+        temp_file_path = str(safe_join(UPLOAD_DIR, f"{timestamp}_{clean_name}"))
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
+
+    try:
+        content = await file.read()
         with open(temp_file_path, "wb") as f:
-            content = await file.read()
             f.write(content)
-        
-        # Validate the file
+        os.chmod(temp_file_path, 0o600)
+
         is_valid, message, users = validate_mosquitto_passwd_file(temp_file_path)
-        
         if not is_valid:
-            logger.warning(f"Invalid mosquitto_passwd file: {message}")
             return {
-                "success": False, 
+                "success": False,
                 "message": message,
                 "results": {
                     "total": 0,
                     "imported": 0,
                     "skipped": 0,
                     "failed": 0,
-                    "details": []
-                }
+                    "details": [],
+                },
             }
-        
-        # Backup existing file if it exists
+
         if os.path.exists(MOSQUITTO_PASSWD_PATH):
-            backup_path = f"{MOSQUITTO_PASSWD_PATH}.bak.{timestamp}"
+            os.makedirs(BACKUP_DIR, mode=0o700, exist_ok=True)
+            backup_path = os.path.join(BACKUP_DIR, f"mosquitto_passwd.bak.{timestamp}")
             shutil.copy2(MOSQUITTO_PASSWD_PATH, backup_path)
-            logger.info(f"Created backup of existing password file at {backup_path}")
-        
-        # Import the file to the destination
+            os.chmod(backup_path, 0o600)
+            prune_backups(BACKUP_DIR, prefix="mosquitto_passwd.bak.", keep=10)
+
         shutil.copy2(temp_file_path, MOSQUITTO_PASSWD_PATH)
-        
-        # Ensure proper permissions - using 644 to match your Dockerfile configuration
-        # This allows owner read/write and everyone else read access
-        os.chmod(MOSQUITTO_PASSWD_PATH, 0o644)
-        
-        # Update dynamic security with users from the password file
+        os.chmod(MOSQUITTO_PASSWD_PATH, 0o640)
+
         dynsec_success, dynsec_message, dynsec_count = update_dynsec_with_passwd_users(users)
-        
-        # Create results for the frontend
-        details = []
-        for username in users:
-            details.append({
-                "username": username,
-                "status": "SUCCESS",
-                "message": "User imported successfully"
-            })
-        
-        # If dynsec update failed, add a warning message
+
+        details = [
+            {"username": u, "status": "SUCCESS", "message": "User imported successfully"}
+            for u in users
+        ]
         result_message = f"Successfully imported password file with {len(users)} users"
-        if dynsec_success:
-            if dynsec_count > 0:
-                result_message += f" and added {dynsec_count} users to dynamic security"
-        else:
+        if dynsec_success and dynsec_count > 0:
+            result_message += f" and added {dynsec_count} users to dynamic security"
+        elif not dynsec_success:
             result_message += f" but failed to update dynamic security: {dynsec_message}"
-            
-        logger.info(result_message)
-        
+
         return {
-            "success": True, 
+            "success": True,
             "message": result_message,
             "results": {
                 "total": len(users),
@@ -228,189 +187,89 @@ async def import_password_file(
                 "failed": 0,
                 "details": details,
                 "dynsec_updated": dynsec_success,
-                "dynsec_added": dynsec_count
-            }
+                "dynsec_added": dynsec_count,
+            },
         }
-    
-    except Exception as e:
-        logger.error(f"Error importing password file: {str(e)}")
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.error("Error importing password file: %s", exc)
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to import password file: {str(e)}"
+            detail="Failed to import password file",
         )
     finally:
-        # Clean up temporary file
         if os.path.exists(temp_file_path):
-            os.remove(temp_file_path)
+            try:
+                os.remove(temp_file_path)
+            except OSError:
+                pass
+
 
 @router.post("/sync-passwd-to-dynsec")
-async def sync_passwd_to_dynsec(
-    api_key: str = Security(get_api_key)
-):
-    """
-    Sync all users from mosquitto_passwd file to dynamic security
-    """
+async def sync_passwd_to_dynsec(api_key: str = Depends(verify_api_key)):
+    """Sync all users from mosquitto_passwd file to dynamic security."""
     try:
-        logger.info("Syncing mosquitto_passwd users to dynamic security")
-        
-        # Check if password file exists
         if not os.path.exists(MOSQUITTO_PASSWD_PATH):
-            return {
-                "success": False,
-                "message": "Password file not found"
-            }
-            
-        # Extract users from the password file
-        users = []
-        with open(MOSQUITTO_PASSWD_PATH, 'r') as f:
+            return {"success": False, "message": "Password file not found"}
+
+        users: list[str] = []
+        with open(MOSQUITTO_PASSWD_PATH, "r", encoding="utf-8") as f:
             for line in f:
-                line = line.strip()
-                if line and ':' in line:
-                    username = line.split(':')[0]
-                    users.append(username)
-                    
+                stripped = line.strip()
+                if stripped and ":" in stripped:
+                    users.append(stripped.split(":", 1)[0])
+
         if not users:
-            return {
-                "success": True,
-                "message": "No users found in password file to sync"
-            }
-                    
-        # Update dynamic security with these users
+            return {"success": True, "message": "No users found in password file to sync"}
+
         success, message, count = update_dynsec_with_passwd_users(users)
-        
         if success:
             return {
                 "success": True,
                 "message": message,
                 "count": count,
-                "users": users[:10] + (["..."] if len(users) > 10 else [])  # Show first 10 users
+                "users": users[:10] + (["..."] if len(users) > 10 else []),
             }
-        else:
-            return {
-                "success": False,
-                "message": message
-            }
-    
-    except Exception as e:
-        logger.error(f"Error syncing passwd to dynsec: {str(e)}")
+        return {"success": False, "message": message}
+    except Exception as exc:
+        logger.error("Error syncing passwd to dynsec: %s", exc)
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to sync password file to dynamic security: {str(e)}"
+            detail="Failed to sync password file to dynamic security",
         )
+
 
 @router.post("/restart-mosquitto")
-async def restart_mosquitto(
-    api_key: str = Security(get_api_key)
-):
-    """
-    Restart the Mosquitto broker service
-    """
-    try:
-        logger.info("Restart Mosquitto broker requested")
-        
-        # Execute restart command
-        restart_script = """#!/bin/bash
-# Kill existing mosquitto process
-pkill mosquitto
+async def restart_mosquitto(api_key: str = Depends(verify_api_key)):
+    """Restart the Mosquitto broker service via supervisord."""
+    ok, msg = await supervisor_restart_mosquitto()
+    return {"success": ok, "message": msg}
 
-# Wait for process to terminate
-sleep 1
-
-# Start mosquitto with config file
-/usr/sbin/mosquitto -c /etc/mosquitto/mosquitto.conf -d
-
-# Check if mosquitto started successfully
-sleep 2
-if pgrep mosquitto > /dev/null; then
-    echo "Mosquitto restarted successfully"
-    exit 0
-else
-    echo "Failed to restart Mosquitto"
-    exit 1
-fi
-"""
-        
-        # Write script to temp file
-        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        script_path = os.path.join(UPLOAD_DIR, f"restart_script_{timestamp}.sh")
-        with open(script_path, "w") as f:
-            f.write(restart_script)
-        
-        # Make executable
-        os.chmod(script_path, 0o755)
-        
-        # Execute script
-        try:
-            result = subprocess.run(
-                ["/bin/bash", script_path],
-                check=True,
-                capture_output=True,
-                text=True,
-                timeout=10  # Set a timeout for the restart process
-            )
-            logger.info(f"Restart output: {result.stdout}")
-            
-            if result.returncode == 0:
-                return {"success": True, "message": "Mosquitto broker restarted successfully"}
-            else:
-                logger.error(f"Restart stderr: {result.stderr}")
-                return {"success": False, "message": f"Failed to restart Mosquitto: {result.stderr}"}
-                
-        except subprocess.CalledProcessError as e:
-            logger.error(f"Restart failed: {e.stderr}")
-            return {"success": False, "message": f"Failed to restart Mosquitto: {e.stderr}"}
-        except subprocess.TimeoutExpired:
-            logger.error("Restart timeout expired")
-            return {"success": False, "message": "Timeout while restarting Mosquitto"}
-        finally:
-            # Clean up script
-            if os.path.exists(script_path):
-                os.remove(script_path)
-    
-    except Exception as e:
-        logger.error(f"Error restarting Mosquitto: {str(e)}")
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to restart Mosquitto: {str(e)}"
-        )
 
 @router.get("/password-file-status")
-async def check_password_file_status(api_key: str = Security(get_api_key)):
-    """
-    Check if the password file exists and get basic stats
-    """
+async def check_password_file_status(api_key: str = Depends(verify_api_key)):
+    """Check if the password file exists and get basic stats."""
     try:
         if not os.path.exists(MOSQUITTO_PASSWD_PATH):
-            return {
-                "exists": False,
-                "message": "Password file does not exist"
-            }
-            
-        # Get file stats and user count
+            return {"exists": False, "message": "Password file does not exist"}
+
         file_stats = os.stat(MOSQUITTO_PASSWD_PATH)
-        file_size = file_stats.st_size
-        modified_time = datetime.fromtimestamp(file_stats.st_mtime).isoformat()
-        
-        # Count users in the file
         user_count = 0
-        try:
-            with open(MOSQUITTO_PASSWD_PATH, 'r') as f:
-                for line in f:
-                    if line.strip():
-                        user_count += 1
-        except Exception as e:
-            logger.warning(f"Error reading password file: {str(e)}")
-                
+        with open(MOSQUITTO_PASSWD_PATH, "r", encoding="utf-8") as f:
+            for line in f:
+                if line.strip():
+                    user_count += 1
+
         return {
             "exists": True,
-            "size_bytes": file_size,
-            "modified": modified_time,
-            "user_count": user_count
+            "size_bytes": file_stats.st_size,
+            "modified": datetime.fromtimestamp(file_stats.st_mtime).isoformat(),
+            "user_count": user_count,
         }
-    
-    except Exception as e:
-        logger.error(f"Error checking password file status: {str(e)}")
+    except Exception as exc:
+        logger.error("Error checking password file status: %s", exc)
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to check password file status: {str(e)}"
+            detail="Failed to check password file status",
         )

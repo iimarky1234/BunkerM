@@ -6,147 +6,163 @@
 # Distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND.
 #
 # app/dynsec/main.py
+import asyncio
 import logging
-from fastapi import FastAPI, HTTPException, Security, Depends, Request, status, UploadFile, File, Form
-from fastapi.security.api_key import APIKeyHeader
+import os
+import sys
+from datetime import datetime
+from enum import Enum
+from logging.handlers import RotatingFileHandler
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+from dotenv import load_dotenv
+from fastapi import Depends, FastAPI, HTTPException, Request, Security, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.trustedhost import TrustedHostMiddleware
-
-""" from slowapi import Limiter, _rate_limit_exceeded_handler
-from slowapi.util import get_remote_address
-from slowapi.errors import RateLimitExceeded
-from fastapi.responses import JSONResponse """
-from pydantic import BaseModel
-from typing import Optional, List, Dict, Any
-import subprocess
-import os
-import json
-import ssl
-from dotenv import load_dotenv
-from enum import Enum
-from datetime import datetime, timedelta
-import secrets
-from logging.handlers import RotatingFileHandler
 from pydantic import BaseModel, Field
-from password_import import router as password_import_router
 import uvicorn
-# Load environment variables from .env file
+
+_APP_ROOT = str(Path(__file__).resolve().parent.parent)
+if _APP_ROOT not in sys.path:
+    sys.path.insert(0, _APP_ROOT)
+
+from common.auth import verify_api_key  # noqa: E402
+from common.config import (  # noqa: E402
+    get_allowed_origins,
+    get_mqtt_host,
+    get_mqtt_password,
+    get_mqtt_port,
+    get_mqtt_username,
+    is_production,
+)
+from common.files import reject_newlines, validate_identifier  # noqa: E402
+from password_import import router as password_import_router  # noqa: E402
+
 load_dotenv()
 
-
-class RequestParams(BaseModel):
-    nonce: Optional[str] = None
-    timestamp: Optional[int] = None
-
-
-# Configure logging
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
-handler = RotatingFileHandler(
-    "dynsec_api_activity.log", maxBytes=10000000, backupCount=5  # 10MB
-)
-logger.addHandler(handler)
+_log_dir = Path(os.getenv("API_LOG_DIR", "/var/log/api"))
+try:
+    _log_dir.mkdir(parents=True, exist_ok=True)
+    _log_path = _log_dir / "dynsec_api_activity.log"
+    logger.addHandler(
+        RotatingFileHandler(str(_log_path), maxBytes=10_000_000, backupCount=5)
+    )
+except OSError:
+    pass
 
-# Environment variables
-MOSQUITTO_ADMIN_USERNAME = os.getenv("MOSQUITTO_ADMIN_USERNAME")
-MOSQUITTO_ADMIN_PASSWORD = os.getenv("MOSQUITTO_ADMIN_PASSWORD")
-MOSQUITTO_IP = os.getenv("MOSQUITTO_IP")
-MOSQUITTO_PORT = os.getenv("MOSQUITTO_PORT")
-API_KEY = os.getenv("API_KEY")
+ALLOWED_HOSTS = [h.strip() for h in os.getenv("ALLOWED_HOSTS", "localhost,127.0.0.1").split(",") if h.strip()]
 
-_api_key_cache: dict = {"key": "", "ts": 0.0}
+_VALID_ACL_TYPES = {
+    "publishClientSend",
+    "publishClientReceive",
+    "subscribeLiteral",
+    "subscribePattern",
+    "unsubscribeLiteral",
+    "unsubscribePattern",
+}
 
-def _get_current_api_key() -> str:
-    """Return the active API key, refreshing from file every 5 s."""
-    import time as _t
-    now = _t.time()
-    if _api_key_cache["key"] and now - _api_key_cache["ts"] < 5.0:
-        return _api_key_cache["key"]
-    key = os.getenv("API_KEY", "")
-    if not key or key == "default_api_key_replace_in_production":
-        try:
-            with open("/nextjs/data/.api_key") as _fh:
-                file_key = _fh.read().strip()
-                if file_key:
-                    key = file_key
-        except Exception:
-            pass
-    if not key:
-        key = "default_api_key_replace_in_production"
-    _api_key_cache["key"] = key
-    _api_key_cache["ts"] = now
-    return key
 
-ALLOWED_HOSTS = os.getenv("ALLOWED_HOSTS", "localhost").split(",")
+def _build_dynsec_base_command() -> List[str]:
+    return [
+        "mosquitto_ctrl",
+        "-h",
+        get_mqtt_host(),
+        "-p",
+        str(get_mqtt_port()),
+        "-u",
+        get_mqtt_username(),
+        "-P",
+        get_mqtt_password(),
+        "dynsec",
+    ]
 
-# Base command for mosquitto_ctrl
-DYNSEC_BASE_COMMAND = [
-    "mosquitto_ctrl",
-    "-h", os.getenv("MOSQUITTO_IP"),
-    "-p", os.getenv("MOSQUITTO_PORT"),
-    "-u", os.getenv("MOSQUITTO_ADMIN_USERNAME"),
-    "-P", os.getenv("MOSQUITTO_ADMIN_PASSWORD"),
-    "dynsec"
-]
 
-# Initialize FastAPI app with versioning
+def _redact_command(cmd: List[str]) -> str:
+    redacted: List[str] = []
+    skip_next = False
+    for idx, token in enumerate(cmd):
+        if skip_next:
+            redacted.append("***")
+            skip_next = False
+            continue
+        if token == "-P":
+            redacted.append(token)
+            skip_next = True
+            continue
+        if token == "setClientPassword" and idx + 2 < len(cmd):
+            redacted.append(token)
+            redacted.append(cmd[idx + 1])
+            redacted.append("***")
+            # skip password two steps ahead via manual slice
+            return " ".join(redacted)
+        redacted.append(token)
+    return " ".join(redacted)
+
+
+def _validate_ident(value: str, field: str) -> str:
+    try:
+        return validate_identifier(value, field)
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
+
+
+def _validate_topic(topic: str) -> str:
+    try:
+        cleaned = reject_newlines(topic, "topic").strip()
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
+    if not cleaned or cleaned.startswith("-"):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Topic must be non-empty and must not start with '-'",
+        )
+    return cleaned
+
+
 app = FastAPI(
     title="Mosquitto Management API",
     version="1.0.0",
-    docs_url="/docs",
-    openapi_url="/openapi.json",
+    docs_url=None if is_production() else "/docs",
+    openapi_url=None if is_production() else "/openapi.json",
 )
 
-# CORS middleware
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],  # Allow all origins
+    allow_origins=get_allowed_origins(),
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
-# Trusted Host middleware
-app.add_middleware(TrustedHostMiddleware, allowed_hosts=ALLOWED_HOSTS)
+if "*" not in ALLOWED_HOSTS:
+    app.add_middleware(TrustedHostMiddleware, allowed_hosts=ALLOWED_HOSTS)
 
-# API Key security
-api_key_header = APIKeyHeader(name="X-API-Key", auto_error=True)
-
-# Import mosquitto password file
 app.include_router(password_import_router, prefix="/api/v1")
 
-async def get_api_key(api_key_header: str = Security(api_key_header)):
-    if api_key_header != _get_current_api_key():
-        logger.warning(f"Invalid API key attempt")
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid API Key"
-        )
-    return api_key_header
 
-
-async def log_request(request: Request):
-    """Log API request details"""
+async def log_request(request: Request) -> None:
+    client_host = request.client.host if request.client else "unknown"
     logger.info(
-        f"Request: {request.method} {request.url} "
-        f"Client: {request.client.host} "
-        f"User-Agent: {request.headers.get('user-agent')} "
-        f"Time: {datetime.now().isoformat()}"
+        "Request: %s %s Client: %s Time: %s",
+        request.method,
+        request.url.path,
+        client_host,
+        datetime.now().isoformat(),
     )
 
 
-@app.middleware("https")
+@app.middleware("http")
 async def add_security_headers(request: Request, call_next):
     response = await call_next(request)
-    response.headers["Strict-Transport-Security"] = (
-        "max-age=31536000; includeSubDomains"
-    )
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["X-Frame-Options"] = "DENY"
     response.headers["X-XSS-Protection"] = "1; mode=block"
     return response
 
 
-# Models
 class ClientCreate(BaseModel):
     username: str
     password: str
@@ -177,14 +193,13 @@ class RoleAssignment(BaseModel):
     priority: Optional[int] = 1
 
 
-class GroupClientAssignment(BaseModel):
-    client_username: str
-
-
-# Define enums for ACL types and permissions
 class ACLType(str, Enum):
-    PUBLISH = "publishClientSend"
-    SUBSCRIBE = "subscribeLiteral"
+    PUBLISH_SEND = "publishClientSend"
+    PUBLISH_RECV = "publishClientReceive"
+    SUBSCRIBE_LITERAL = "subscribeLiteral"
+    SUBSCRIBE_PATTERN = "subscribePattern"
+    UNSUBSCRIBE_LITERAL = "unsubscribeLiteral"
+    UNSUBSCRIBE_PATTERN = "unsubscribePattern"
 
 
 class Permission(str, Enum):
@@ -192,676 +207,439 @@ class Permission(str, Enum):
     DENY = "deny"
 
 
-# Model for ACL request
 class ACLRequest(BaseModel):
     topic: str = Field(..., description="MQTT topic")
-    aclType: str = Field(
-        ..., description="ACL type (publishClientSend or subscribeLiteral)"
-    )
+    aclType: str = Field(..., description="ACL type")
     permission: str = Field(..., description="Permission (allow or deny)")
 
 
-# Mosquitto command execution with logging
-def execute_mosquitto_command(command: list, input_data: str = None) -> tuple[bool, str]:
+async def execute_mosquitto_command(
+    command: list[str], input_data: Optional[str] = None, timeout: int = 15
+) -> tuple[bool, str]:
     try:
-        full_command = DYNSEC_BASE_COMMAND + command
-        logger.debug(f"Executing command: {' '.join(full_command)}")
-        process = subprocess.Popen(
-            full_command,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
+        full_command = _build_dynsec_base_command() + command
+        logger.debug("Executing command: %s", _redact_command(full_command))
+        proc = await asyncio.create_subprocess_exec(
+            *full_command,
+            stdin=asyncio.subprocess.PIPE if input_data is not None else None,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
         )
+        stdin_bytes = input_data.encode("utf-8") if input_data is not None else None
+        stdout, stderr = await asyncio.wait_for(
+            proc.communicate(input=stdin_bytes), timeout=timeout
+        )
+        out_str = stdout.decode("utf-8", errors="replace").strip()
+        err_str = stderr.decode("utf-8", errors="replace").strip()
+        if proc.returncode == 0:
+            return True, out_str
+        logger.error("mosquitto_ctrl failed (%s): %s", proc.returncode, err_str)
+        return False, err_str or "Command failed"
+    except asyncio.TimeoutError:
+        logger.error("mosquitto_ctrl timed out after %ss", timeout)
+        return False, "Broker command timed out"
+    except Exception as exc:
+        logger.error("Error executing mosquitto_ctrl: %s", exc)
+        return False, "Internal command execution error"
 
-        stdout, stderr = process.communicate(input=input_data)
 
-        if process.returncode == 0:
-            logger.debug(f"Command succeeded: {stdout.strip()}")
-            return True, stdout.strip()
-        else:
-            logger.error(f"Command failed: {stderr.strip()}")
-            return False, stderr.strip()
-
-    except Exception as e:
-        logger.error(f"Error executing command: {str(e)}")
-        return False, str(e)
-
-
-# Client management endpoints
 @app.post("/api/v1/clients", response_model=ClientResponse)
 async def create_client(
     client: ClientCreate,
     request: Request,
     nonce: Optional[str] = None,
     timestamp: Optional[int] = None,
-    api_key: str = Security(get_api_key),
+    api_key: str = Depends(verify_api_key),
 ):
     await log_request(request)
-    logger.info(f"Creating new client with username: {client.username}")
-
+    username = _validate_ident(client.username, "username")
     try:
-        # Command to create the client
-        command = ["createClient", client.username]
+        password = reject_newlines(client.password, "password")
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
+    if not password:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST, detail="Password is required"
+        )
 
-        # Execute the createClient command
-        success, result = execute_mosquitto_command(command)
-
+    logger.info("Creating new client with username: %s", username)
+    try:
+        success, result = await execute_mosquitto_command(["createClient", username])
         if not success:
-            logger.error(f"Error creating client {client.username}: {result}")
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail=f"Error creating client: {result}",
             )
 
-        # Command to set the client password
-        set_password_command = ["setClientPassword", client.username, client.password]
-
-        # Execute the setClientPassword command
-        success, result = execute_mosquitto_command(set_password_command)
-
+        success, result = await execute_mosquitto_command(
+            ["setClientPassword", username, password]
+        )
         if not success:
-            logger.error(
-                f"Error setting password for client {client.username}: {result}"
-            )
-            # Try to cleanup the created client if password setting fails
-            cleanup_command = ["deleteClient", client.username]
-            execute_mosquitto_command(cleanup_command)
-
+            await execute_mosquitto_command(["deleteClient", username])
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail=f"Error setting password: {result}",
             )
 
-        logger.info(f"Successfully created client: {client.username}")
         return ClientResponse(
-            username=client.username,
+            username=username,
             message="Client created and password set successfully",
             success=True,
         )
-
     except HTTPException:
         raise
-    except Exception as e:
-        logger.error(f"Unexpected error creating client {client.username}: {str(e)}")
-        # Attempt cleanup on unexpected error
+    except Exception as exc:
+        logger.error("Unexpected error creating client %s: %s", username, exc)
         try:
-            cleanup_command = ["deleteClient", client.username]
-            execute_mosquitto_command(cleanup_command)
-        except:
+            await execute_mosquitto_command(["deleteClient", username])
+        except Exception:
             pass
-
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Internal server error: {str(e)}",
+            detail="Internal server error",
         )
 
 
-# List Clients Endpoint
 @app.get("/api/v1/clients")
 async def list_clients(
     request: Request,
-    nonce: Optional[str] = None,  # Make nonce optional
-    timestamp: Optional[
-        int
-    ] = None,  # Make timestamp optional and ensure it's an integer
-    api_key: str = Security(get_api_key),
+    nonce: Optional[str] = None,
+    timestamp: Optional[int] = None,
+    api_key: str = Depends(verify_api_key),
 ):
-    """List all clients"""
     await log_request(request)
-    logger.info(f"Listing clients. Nonce: {nonce}, Timestamp: {timestamp}")
-
     try:
-        command = ["listClients"]
-
-        success, result = execute_mosquitto_command(command)
+        success, result = await execute_mosquitto_command(["listClients"])
         if not success:
-            logger.error(f"Failed to list clients: {result}")
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=result)
-
-        logger.info("Successfully retrieved client list")
         return {"clients": result}
-
-    except Exception as e:
-        logger.error(f"Unexpected error listing clients: {str(e)}")
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.error("Unexpected error listing clients: %s", exc)
         raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=str(e)
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Internal server error",
         )
 
 
-# Get Single Client Endpoint
+def _parse_name_priority(text: str) -> tuple[str, str]:
+    if "(" in text and ")" in text:
+        name_part, rest = text.split("(", 1)
+        prio = rest.split(")", 1)[0].replace("priority:", "").strip()
+        return name_part.strip(), prio
+    return text.strip(), "0"
+
+
 @app.get("/api/v1/clients/{username}")
 async def get_client(
     username: str,
     request: Request,
-    api_key: str = Security(get_api_key),
+    api_key: str = Depends(verify_api_key),
 ):
-    """Get details for a specific client"""
     await log_request(request)
-    logger.info(f"Fetching details for client: {username}")
-
+    username = _validate_ident(username, "username")
     try:
-        command = ["getClient", username]
-        success, result = execute_mosquitto_command(command)
-
+        success, result = await execute_mosquitto_command(["getClient", username])
         if not success:
-            logger.error(f"Client not found: {username}")
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail=f"Client {username} not found",
             )
 
-        # Parse the output
-        try:
-            lines = result.split("\n")
-            client_info = {"username": "", "clientid": "", "disabled": False, "roles": [], "groups": []}
+        client_info: Dict[str, Any] = {
+            "username": "",
+            "clientid": "",
+            "disabled": False,
+            "roles": [],
+            "groups": [],
+        }
+        section: Optional[str] = None
+        for raw_line in result.splitlines():
+            line = raw_line.strip()
+            if not line:
+                continue
+            if line.startswith("Username:"):
+                client_info["username"] = line.split("Username:", 1)[1].strip()
+                section = None
+            elif line.startswith("Clientid:"):
+                client_info["clientid"] = line.split("Clientid:", 1)[1].strip()
+                section = None
+            elif line.startswith("Disabled:"):
+                client_info["disabled"] = (
+                    line.split("Disabled:", 1)[1].strip().lower() == "true"
+                )
+                section = None
+            elif line.startswith("Roles:"):
+                section = "roles"
+                entry = line.split("Roles:", 1)[1].strip()
+                if entry:
+                    name, prio = _parse_name_priority(entry)
+                    if name:
+                        client_info["roles"].append({"name": name, "priority": prio})
+            elif line.startswith("Groups:"):
+                section = "groups"
+                entry = line.split("Groups:", 1)[1].strip()
+                if entry:
+                    name, prio = _parse_name_priority(entry)
+                    if name:
+                        client_info["groups"].append({"name": name, "priority": prio})
+            elif "priority:" in line and section in ("roles", "groups"):
+                name, prio = _parse_name_priority(line)
+                if name:
+                    client_info[section].append({"name": name, "priority": prio})
 
-            for line in lines:
-                line = line.strip()
-                if line.startswith("Username:"):
-                    client_info["username"] = line.split("Username:")[1].strip()
-                elif line.startswith("Clientid:"):
-                    client_info["clientid"] = line.split("Clientid:")[1].strip()
-                elif line.startswith("Disabled:"):
-                    client_info["disabled"] = line.split("Disabled:")[1].strip().lower() == "true"
-                elif line.startswith("Roles:"):
-                    role_info = line.split("Roles:")[1].strip()
-                    if role_info:
-                        role_parts = role_info.split("(")
-                        role_name = role_parts[0].strip()
-                        priority = (
-                            role_parts[1].split(")")[0].replace("priority:", "").strip()
-                        )
-                        client_info["roles"].append(
-                            {"name": role_name, "priority": priority}
-                        )
-                elif "priority:" in line:
-                    if "(" in line and ")" in line:
-                        parts = line.strip().split("(")
-                        name = parts[0].strip()
-                        priority = (
-                            parts[1].split(")")[0].replace("priority:", "").strip()
-                        )
-                        if name:
-                            if "Groups:" in line:
-                                client_info["groups"] = []
-                            client_info["groups"].append(
-                                {"name": name, "priority": priority}
-                            )
-
-            logger.info(f"Successfully retrieved details for client: {username}")
-            return {"client": client_info}
-
-        except Exception as parse_error:
-            logger.error(f"Error parsing client details: {str(parse_error)}")
-            raise HTTPException(
-                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-                detail=f"Error parsing client details: {str(parse_error)}",
-            )
-
+        return {"client": client_info}
     except HTTPException:
         raise
-    except Exception as e:
-        logger.error(f"Unexpected error getting client {username}: {str(e)}")
+    except Exception as exc:
+        logger.error("Unexpected error getting client %s: %s", username, exc)
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Internal server error: {str(e)}",
+            detail="Internal server error",
         )
 
 
-# Enable Client Endpoint
 @app.put("/api/v1/clients/{username}/enable")
 async def enable_client(
     username: str,
     request: Request,
-    api_key: str = Security(get_api_key),
+    api_key: str = Depends(verify_api_key),
 ):
-    """Enable a specific MQTT client"""
     await log_request(request)
-    logger.info(f"Enabling client: {username}")
-
-    try:
-        command = ["enableClient", username]
-
-        success, result = execute_mosquitto_command(command)
-        if not success:
-            logger.error(f"Failed to enable client {username}: {result}")
-            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=result)
-
-        logger.info(f"Successfully enabled client: {username}")
-        return {"message": f"Client {username} enabled successfully"}
-
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.error(f"Unexpected error enabling client {username}: {str(e)}")
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Internal server error: {str(e)}",
-        )
+    username = _validate_ident(username, "username")
+    success, result = await execute_mosquitto_command(["enableClient", username])
+    if not success:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=result)
+    return {"message": f"Client {username} enabled successfully"}
 
 
-# Disable Client Endpoint
 @app.put("/api/v1/clients/{username}/disable")
 async def disable_client(
     username: str,
     request: Request,
-    api_key: str = Security(get_api_key),
+    api_key: str = Depends(verify_api_key),
 ):
-    """Disable a specific MQTT client"""
     await log_request(request)
-    logger.info(f"Disabling client: {username}")
-
-    try:
-        command = ["disableClient", username]
-
-        success, result = execute_mosquitto_command(command)
-        if not success:
-            logger.error(f"Failed to disable client {username}: {result}")
-            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=result)
-
-        logger.info(f"Successfully disabled client: {username}")
-        return {"message": f"Client {username} disabled successfully"}
-
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.error(f"Unexpected error disabling client {username}: {str(e)}")
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Internal server error: {str(e)}",
-        )
+    username = _validate_ident(username, "username")
+    success, result = await execute_mosquitto_command(["disableClient", username])
+    if not success:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=result)
+    return {"message": f"Client {username} disabled successfully"}
 
 
-# Remove Client Endpoint
 @app.delete("/api/v1/clients/{username}")
 async def remove_client(
     username: str,
     request: Request,
-    api_key: str = Security(get_api_key),
+    api_key: str = Depends(verify_api_key),
 ):
-    """Remove a specific MQTT client"""
+    username = _validate_ident(username, "username")
     if username == "BunkerAI":
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="The BunkerAI system client cannot be removed.",
         )
     await log_request(request)
-    logger.info(f"Removing client: {username}")
-
-    try:
-        command = ["deleteClient", username]
-
-        success, result = execute_mosquitto_command(command)
-        if not success:
-            logger.error(f"Failed to remove client {username}: {result}")
-            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=result)
-
-        logger.info(f"Successfully removed client: {username}")
-        return {"message": f"Client {username} removed successfully"}
-
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.error(f"Unexpected error removing client {username}: {str(e)}")
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Internal server error: {str(e)}",
-        )
+    success, result = await execute_mosquitto_command(["deleteClient", username])
+    if not success:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=result)
+    return {"message": f"Client {username} removed successfully"}
 
 
-# Role Management Endpoints
 @app.post("/api/v1/roles")
 async def create_role(
     role: RoleCreate,
     request: Request,
-    nonce: Optional[str] = None,  # Make nonce optional
-    timestamp: Optional[
-        int
-    ] = None,  # Make timestamp optional and ensure it's an integer
-    api_key: str = Security(get_api_key),
+    nonce: Optional[str] = None,
+    timestamp: Optional[int] = None,
+    api_key: str = Depends(verify_api_key),
 ):
-    """Create a new role"""
     await log_request(request)
-    logger.info(f"Creating new role: {role.name}")
-
-    try:
-        command = ["createRole", role.name]
-
-        success, result = execute_mosquitto_command(command)
-        if not success:
-            logger.error(f"Failed to create role {role.name}: {result}")
-            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=result)
-
-        logger.info(f"Successfully created role: {role.name}")
-        return {"message": f"Role {role.name} created successfully"}
-
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.error(f"Unexpected error creating role {role.name}: {str(e)}")
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Internal server error: {str(e)}",
-        )
+    role_name = _validate_ident(role.name, "role name")
+    success, result = await execute_mosquitto_command(["createRole", role_name])
+    if not success:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=result)
+    return {"message": f"Role {role_name} created successfully"}
 
 
-# List Roles Endpoint
 @app.get("/api/v1/roles")
 async def list_roles(
     request: Request,
-    nonce: Optional[str] = None,  # Make nonce optional
-    timestamp: Optional[
-        int
-    ] = None,  # Make timestamp optional and ensure it's an integer
-    api_key: str = Security(get_api_key),
+    nonce: Optional[str] = None,
+    timestamp: Optional[int] = None,
+    api_key: str = Depends(verify_api_key),
 ):
-    """List all clients"""
     await log_request(request)
-    logger.info(f"Listing clients. Nonce: {nonce}, Timestamp: {timestamp}")
-
     try:
-        command = ["listRoles"]
-
-        success, result = execute_mosquitto_command(command)
+        success, result = await execute_mosquitto_command(["listRoles"])
         if not success:
-            logger.error(f"Failed to list roles: {result}")
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=result)
-
-        logger.info("Successfully retrieved role list")
         return {"roles": result}
-
-    except Exception as e:
-        logger.error(f"Unexpected error listing roles: {str(e)}")
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.error("Unexpected error listing roles: %s", exc)
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Internal server error: {str(e)}",
+            detail="Internal server error",
         )
 
 
-# Get Role Details Endpoint
 @app.get("/api/v1/roles/{role_name}")
 async def get_role(
     role_name: str,
     request: Request,
-    api_key: str = Security(get_api_key),
+    api_key: str = Depends(verify_api_key),
 ):
-    """Get details for a specific role"""
     await log_request(request)
-    logger.info(f"Fetching details for role: {role_name}")
-
-    try:
-        command = ["getRole", role_name]
-
-        success, result = execute_mosquitto_command(command)
-        if not success:
-            logger.error(f"Role not found: {role_name}")
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail=f"Role {role_name} not found",
-            )
-
-        try:
-            lines = result.split("\n")
-            acls = []
-
-            for line in lines:
-                line = line.strip()
-                if "ACLs:" in line or any(
-                    acl_type in line
-                    for acl_type in ["publishClientSend", "subscribeLiteral"]
-                ):
-                    acl_info = (
-                        line.split("ACLs:")[1].strip()
-                        if "ACLs:" in line
-                        else line.strip()
-                    )
-
-                    parts = [p.strip() for p in acl_info.split(":")]
-                    if len(parts) >= 3:
-                        acl_type = parts[0].strip()
-                        permission = parts[1].strip()
-                        topic_and_priority = parts[2].strip()
-
-                        topic = topic_and_priority.split("(")[0].strip()
-                        priority = "0"
-                        if "(priority:" in topic_and_priority:
-                            priority = (
-                                topic_and_priority.split("priority:")[1]
-                                .strip(")")
-                                .strip()
-                            )
-
-                        acls.append(
-                            {
-                                "topic": topic,
-                                "aclType": acl_type,
-                                "permission": permission,
-                                "priority": int(priority),
-                            }
-                        )
-
-            logger.info(f"Successfully retrieved details for role: {role_name}")
-            return {"role": role_name, "acls": acls}
-
-        except Exception as parse_error:
-            logger.error(f"Error parsing role details: {str(parse_error)}")
-            return {
-                "role": role_name,
-                "acls": [],
-                "raw_output": result,
-                "error": str(parse_error),
-            }
-
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.error(f"Unexpected error getting role {role_name}: {str(e)}")
+    role_name = _validate_ident(role_name, "role_name")
+    success, result = await execute_mosquitto_command(["getRole", role_name])
+    if not success:
         raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Internal server error: {str(e)}",
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Role {role_name} not found",
         )
 
+    acls = []
+    for raw_line in result.splitlines():
+        line = raw_line.strip()
+        if "ACLs:" in line or any(t in line for t in _VALID_ACL_TYPES):
+            acl_info = line.split("ACLs:", 1)[1].strip() if "ACLs:" in line else line
+            parts = [p.strip() for p in acl_info.split(":", 2)]
+            if len(parts) >= 3:
+                acl_type = parts[0]
+                permission = parts[1]
+                topic_and_priority = parts[2]
+                topic = topic_and_priority.split("(", 1)[0].strip()
+                priority = 0
+                if "(priority:" in topic_and_priority:
+                    prio_raw = (
+                        topic_and_priority.split("priority:", 1)[1]
+                        .split(")", 1)[0]
+                        .strip()
+                    )
+                    try:
+                        priority = int(prio_raw)
+                    except ValueError:
+                        priority = 0
+                acls.append(
+                    {
+                        "topic": topic,
+                        "aclType": acl_type,
+                        "permission": permission,
+                        "priority": priority,
+                    }
+                )
+    return {"role": role_name, "acls": acls}
 
-# Role Assignment Endpoints
+
 @app.post("/api/v1/clients/{username}/roles")
 async def add_client_role(
     username: str,
     role: RoleAssignment,
     request: Request,
-    api_key: str = Security(get_api_key),
+    api_key: str = Depends(verify_api_key),
 ):
-    """Assign a role to a client"""
     await log_request(request)
-    logger.info(f"Assigning role {role.role_name} to client {username}")
-
-    try:
-        command = ["addClientRole", username, role.role_name, "1"]
-
-        success, result = execute_mosquitto_command(command)
-        if not success:
-            logger.error(
-                f"Failed to assign role {role.role_name} to client {username}: {result}"
-            )
-            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=result)
-
-        logger.info(f"Successfully assigned role {role.role_name} to client {username}")
-        return {"message": f"Role {role.role_name} assigned to client {username}"}
-
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.error(f"Unexpected error assigning role: {str(e)}")
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Internal server error: {str(e)}",
-        )
+    username = _validate_ident(username, "username")
+    role_name = _validate_ident(role.role_name, "role_name")
+    priority = str(role.priority if role.priority is not None else 1)
+    success, result = await execute_mosquitto_command(
+        ["addClientRole", username, role_name, priority]
+    )
+    if not success:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=result)
+    return {"message": f"Role {role_name} assigned to client {username}"}
 
 
-# Remove Role from Client
 @app.delete("/api/v1/clients/{username}/roles/{role_name}")
 async def remove_client_role(
     username: str,
     role_name: str,
     request: Request,
-    api_key: str = Security(get_api_key),
+    api_key: str = Depends(verify_api_key),
 ):
-    """Remove a role from a client"""
     await log_request(request)
-    logger.info(f"Removing role {role_name} from client {username}")
-
-    try:
-        command = ["removeClientRole", username, role_name]
-
-        success, result = execute_mosquitto_command(command)
-        if not success:
-            logger.error(
-                f"Failed to remove role {role_name} from client {username}: {result}"
-            )
-            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=result)
-
-        logger.info(f"Successfully removed role {role_name} from client {username}")
-        return {"message": f"Role {role_name} removed from client {username}"}
-
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.error(f"Unexpected error removing role: {str(e)}")
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Internal server error: {str(e)}",
-        )
+    username = _validate_ident(username, "username")
+    role_name = _validate_ident(role_name, "role_name")
+    success, result = await execute_mosquitto_command(
+        ["removeClientRole", username, role_name]
+    )
+    if not success:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=result)
+    return {"message": f"Role {role_name} removed from client {username}"}
 
 
-# Add Role to Group
 @app.post("/api/v1/groups/{group_name}/roles")
 async def add_group_role(
     group_name: str,
     role: RoleAssignment,
     request: Request,
-    api_key: str = Security(get_api_key),
+    api_key: str = Depends(verify_api_key),
 ):
-    """Assign a role to a group"""
     await log_request(request)
-    logger.info(f"Assigning role {role.role_name} to group {group_name}")
-
-    try:
-        command = ["addGroupRole", group_name, role.role_name]
-
-        success, result = execute_mosquitto_command(command)
-        if not success:
-            logger.error(
-                f"Failed to assign role {role.role_name} to group {group_name}: {result}"
-            )
-            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=result)
-
-        logger.info(
-            f"Successfully assigned role {role.role_name} to group {group_name}"
-        )
-        return {"message": f"Role {role.role_name} assigned to group {group_name}"}
-
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.error(f"Unexpected error assigning group role: {str(e)}")
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Internal server error: {str(e)}",
-        )
+    group_name = _validate_ident(group_name, "group_name")
+    role_name = _validate_ident(role.role_name, "role_name")
+    cmd = ["addGroupRole", group_name, role_name]
+    if role.priority is not None:
+        cmd.append(str(role.priority))
+    success, result = await execute_mosquitto_command(cmd)
+    if not success:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=result)
+    return {"message": f"Role {role_name} assigned to group {group_name}"}
 
 
-# Remove Role from Group
 @app.delete("/api/v1/groups/{group_name}/roles/{role_name}")
 async def remove_group_role(
     group_name: str,
     role_name: str,
     request: Request,
-    api_key: str = Security(get_api_key),
+    api_key: str = Depends(verify_api_key),
 ):
-    """Remove a role from a group"""
     await log_request(request)
-    logger.info(f"Removing role {role_name} from group {group_name}")
-
-    try:
-        command = ["removeGroupRole", group_name, role_name]
-
-        success, result = execute_mosquitto_command(command)
-        if not success:
-            logger.error(
-                f"Failed to remove role {role_name} from group {group_name}: {result}"
-            )
-            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=result)
-
-        logger.info(f"Successfully removed role {role_name} from group {group_name}")
-        return {"message": f"Role {role_name} removed from group {group_name}"}
-
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.error(f"Unexpected error removing group role: {str(e)}")
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Internal server error: {str(e)}",
-        )
+    group_name = _validate_ident(group_name, "group_name")
+    role_name = _validate_ident(role_name, "role_name")
+    success, result = await execute_mosquitto_command(
+        ["removeGroupRole", group_name, role_name]
+    )
+    if not success:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=result)
+    return {"message": f"Role {role_name} removed from group {group_name}"}
 
 
-# Group Management Endpoints
 @app.post("/api/v1/groups")
 async def create_group(
     group: GroupCreate,
     request: Request,
-    api_key: str = Security(get_api_key),
+    api_key: str = Depends(verify_api_key),
 ):
-    """Create a new group"""
     await log_request(request)
-    logger.info(f"Creating new group: {group.name}")
-
-    try:
-        command = ["createGroup", group.name]
-
-        success, result = execute_mosquitto_command(command)
-        if not success:
-            logger.error(f"Failed to create group {group.name}: {result}")
-            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=result)
-
-        logger.info(f"Successfully created group: {group.name}")
-        return {"message": f"Group {group.name} created successfully"}
-
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.error(f"Unexpected error creating group: {str(e)}")
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Internal server error: {str(e)}",
-        )
+    group_name = _validate_ident(group.name, "group name")
+    success, result = await execute_mosquitto_command(["createGroup", group_name])
+    if not success:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=result)
+    return {"message": f"Group {group_name} created successfully"}
 
 
 @app.get("/api/v1/groups")
 async def list_groups(
     request: Request,
-    api_key: str = Security(get_api_key),
+    api_key: str = Depends(verify_api_key),
 ):
-    """List all groups"""
     await log_request(request)
-    logger.info("Fetching list of all groups")
-
     try:
-        command = ["listGroups"]
-
-        success, result = execute_mosquitto_command(command)
+        success, result = await execute_mosquitto_command(["listGroups"])
         if not success:
-            logger.error(f"Failed to list groups: {result}")
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=result)
-
-        logger.info("Successfully retrieved group list")
         return {"groups": result}
-
-    except Exception as e:
-        logger.error(f"Unexpected error listing groups: {str(e)}")
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.error("Unexpected error listing groups: %s", exc)
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Internal server error: {str(e)}",
+            detail="Internal server error",
         )
 
 
@@ -869,154 +647,87 @@ async def list_groups(
 async def get_group(
     group_name: str,
     request: Request,
-    api_key: str = Security(get_api_key),
+    api_key: str = Depends(verify_api_key),
 ):
-    """Get details for a specific group"""
     await log_request(request)
-    logger.info(f"Fetching details for group: {group_name}")
-
-    try:
-        command = ["getGroup", group_name]
-
-        success, result = execute_mosquitto_command(command)
-        if not success:
-            logger.error(f"Group not found: {group_name}")
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail=f"Group {group_name} not found",
-            )
-
-        try:
-            # Parse the output
-            lines = result.split("\n")
-            group_info = {"name": "", "roles": [], "clients": []}
-
-            for line in lines:
-                line = line.strip()
-                if line.startswith("Groupname:"):
-                    group_info["name"] = line.split("Groupname:")[1].strip()
-                elif line.startswith("Roles:"):
-                    role_info = line.split("Roles:")[1].strip()
-                    if role_info:
-                        role_parts = role_info.split("(")
-                        role_name = role_parts[0].strip()
-                        priority = (
-                            role_parts[1].split(")")[0].replace("priority:", "").strip()
-                        )
-                        group_info["roles"].append(
-                            {"name": role_name, "priority": priority}
-                        )
-                elif (
-                    line
-                    and not line.startswith("Groupname:")
-                    and not line.startswith("Roles:")
-                ):
-                    if line.startswith("Clients:"):
-                        client = line.split("Clients:")[1].strip()
-                        if client:
-                            group_info["clients"].append(client)
-                    else:
-                        group_info["clients"].append(line.strip())
-
-            logger.info(f"Successfully retrieved details for group: {group_name}")
-            return {"group": group_info}
-
-        except Exception as parse_error:
-            logger.error(f"Error parsing group details: {str(parse_error)}")
-            raise HTTPException(
-                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-                detail=f"Error parsing group details: {str(parse_error)}",
-            )
-
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.error(f"Unexpected error getting group {group_name}: {str(e)}")
+    group_name = _validate_ident(group_name, "group_name")
+    success, result = await execute_mosquitto_command(["getGroup", group_name])
+    if not success:
         raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Internal server error: {str(e)}",
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Group {group_name} not found",
         )
+
+    group_info: Dict[str, Any] = {"name": "", "roles": [], "clients": []}
+    section: Optional[str] = None
+    for raw_line in result.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if line.startswith("Groupname:"):
+            group_info["name"] = line.split("Groupname:", 1)[1].strip()
+            section = None
+        elif line.startswith("Roles:"):
+            section = "roles"
+            entry = line.split("Roles:", 1)[1].strip()
+            if entry:
+                name, prio = _parse_name_priority(entry)
+                if name:
+                    group_info["roles"].append({"name": name, "priority": prio})
+        elif line.startswith("Clients:"):
+            section = "clients"
+            client_val = line.split("Clients:", 1)[1].strip()
+            if client_val:
+                group_info["clients"].append(client_val)
+        elif section == "roles" and "priority:" in line:
+            name, prio = _parse_name_priority(line)
+            if name:
+                group_info["roles"].append({"name": name, "priority": prio})
+        else:
+            group_info["clients"].append(line)
+
+    return {"group": group_info}
 
 
 @app.delete("/api/v1/groups/{group_name}")
 async def delete_group(
     group_name: str,
     request: Request,
-    api_key: str = Security(get_api_key),
+    api_key: str = Depends(verify_api_key),
 ):
-    """Delete a specific group"""
     await log_request(request)
-    logger.info(f"Deleting group: {group_name}")
-
-    try:
-        command = ["deleteGroup", group_name]
-
-        success, result = execute_mosquitto_command(command)
-        if not success:
-            logger.error(f"Failed to delete group {group_name}: {result}")
-            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=result)
-
-        logger.info(f"Successfully deleted group: {group_name}")
-        return {"message": f"Group {group_name} deleted successfully"}
-
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.error(f"Unexpected error deleting group: {str(e)}")
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Internal server error: {str(e)}",
-        )
+    group_name = _validate_ident(group_name, "group_name")
+    success, result = await execute_mosquitto_command(["deleteGroup", group_name])
+    if not success:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=result)
+    return {"message": f"Group {group_name} deleted successfully"}
 
 
-# Group Client Management Endpoints
 @app.post("/api/v1/groups/{group_name}/clients")
 async def add_client_to_group(
     group_name: str,
     data: dict,
     request: Request,
-    api_key: str = Security(get_api_key),
+    api_key: str = Depends(verify_api_key),
 ):
-    """Add a client to a group"""
     await log_request(request)
-
-    username = data.get("username")
-    priority = data.get("priority")
-
-    if not username:
-        logger.error("Username not provided in request")
+    group_name = _validate_ident(group_name, "group_name")
+    raw_username = data.get("username")
+    if not raw_username or not isinstance(raw_username, str):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST, detail="Username is required"
         )
+    username = _validate_ident(raw_username, "username")
+    priority = data.get("priority")
 
-    logger.info(f"Adding client {username} to group {group_name}")
+    command = ["addGroupClient", group_name, username]
+    if priority is not None:
+        command.extend(["--priority", str(int(priority))])
 
-    try:
-        command = ["addGroupClient", group_name, username]
-
-        if priority:
-            command.extend(["--priority", str(priority)])
-
-        success, result = execute_mosquitto_command(command)
-        if not success:
-            logger.error(
-                f"Failed to add client {username} to group {group_name}: {result}"
-            )
-            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=result)
-
-        logger.info(f"Successfully added client {username} to group {group_name}")
-        return {
-            "message": f"Client {username} added to group {group_name} successfully"
-        }
-
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.error(f"Unexpected error adding client to group: {str(e)}")
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Internal server error: {str(e)}",
-        )
+    success, result = await execute_mosquitto_command(command)
+    if not success:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=result)
+    return {"message": f"Client {username} added to group {group_name} successfully"}
 
 
 @app.delete("/api/v1/groups/{group_name}/clients/{username}")
@@ -1024,99 +735,64 @@ async def remove_client_from_group(
     group_name: str,
     username: str,
     request: Request,
-    api_key: str = Security(get_api_key),
+    api_key: str = Depends(verify_api_key),
 ):
-    """Remove a client from a group"""
     await log_request(request)
-    logger.info(f"Removing client {username} from group {group_name}")
-
-    try:
-        command = ["removeGroupClient", group_name, username]
-
-        success, result = execute_mosquitto_command(command)
-        if not success:
-            logger.error(
-                f"Failed to remove client {username} from group {group_name}: {result}"
-            )
-            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=result)
-
-        logger.info(f"Successfully removed client {username} from group {group_name}")
-        return {
-            "message": f"Client {username} removed from group {group_name} successfully"
-        }
-
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.error(f"Unexpected error removing client from group: {str(e)}")
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Internal server error: {str(e)}",
-        )
+    group_name = _validate_ident(group_name, "group_name")
+    username = _validate_ident(username, "username")
+    success, result = await execute_mosquitto_command(
+        ["removeGroupClient", group_name, username]
+    )
+    if not success:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=result)
+    return {"message": f"Client {username} removed from group {group_name} successfully"}
 
 
-# ACL Management Endpoints
 @app.post("/api/v1/roles/{role_name}/acls")
 async def add_role_acl(
     role_name: str,
     acl: ACLRequest,
     request: Request,
-    api_key: str = Security(get_api_key),
+    api_key: str = Depends(verify_api_key),
 ):
-    """Add an ACL to a role"""
     await log_request(request)
-    logger.info(f"Adding ACL to role {role_name}: {acl.dict()}")
-
-    try:
-        # Validate ACL type
-        if acl.aclType not in ["publishClientSend", "subscribeLiteral"]:
-            logger.error(f"Invalid ACL type: {acl.aclType}")
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Invalid aclType. Must be 'publishClientSend' or 'subscribeLiteral'",
-            )
-
-        # Validate permission
-        if acl.permission not in ["allow", "deny"]:
-            logger.error(f"Invalid permission: {acl.permission}")
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Invalid permission. Must be 'allow' or 'deny'",
-            )
-
-        command = ["addRoleACL", role_name, acl.aclType, acl.topic, acl.permission]
-
-        success, result = execute_mosquitto_command(command)
-        if not success:
-            logger.error(f"Failed to add ACL to role {role_name}: {result}")
-            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=result)
-
-        logger.info(f"Successfully added ACL to role {role_name}")
-        return {
-            "message": f"ACL added successfully to role {role_name}",
-            "details": {
-                "role": role_name,
-                "topic": acl.topic,
-                "aclType": acl.aclType,
-                "permission": acl.permission,
-            },
-        }
-
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.error(f"Unexpected error adding ACL: {str(e)}")
+    role_name = _validate_ident(role_name, "role_name")
+    topic = _validate_topic(acl.topic)
+    if acl.aclType not in _VALID_ACL_TYPES:
         raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Internal server error: {str(e)}",
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Invalid aclType. Must be one of: {', '.join(sorted(_VALID_ACL_TYPES))}",
+        )
+    if acl.permission not in ("allow", "deny"):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid permission. Must be 'allow' or 'deny'",
         )
 
+    success, result = await execute_mosquitto_command(
+        ["addRoleACL", role_name, acl.aclType, topic, acl.permission]
+    )
+    if not success:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=result)
 
-# remove role
+    return {
+        "message": f"ACL added successfully to role {role_name}",
+        "details": {
+            "role": role_name,
+            "topic": topic,
+            "aclType": acl.aclType,
+            "permission": acl.permission,
+        },
+    }
+
+
 @app.delete("/api/v1/roles/{role_name}")
-async def delete_role(role_name: str, api_key: str = Security(get_api_key)):
-    command = ["deleteRole", role_name]
-    success, result = execute_mosquitto_command(command)
+async def delete_role(
+    role_name: str,
+    api_key: str = Depends(verify_api_key),
+):
+    role_name = _validate_ident(role_name, "role_name")
+    success, result = await execute_mosquitto_command(["deleteRole", role_name])
     if not success:
         raise HTTPException(status_code=400, detail=result)
     return {"message": f"Role {role_name} deleted successfully"}
@@ -1124,31 +800,29 @@ async def delete_role(role_name: str, api_key: str = Security(get_api_key)):
 
 @app.delete("/api/v1/roles/{role_name}/acls")
 async def remove_role_acl(
-    role_name: str, acl_type: ACLType, topic: str, api_key: str = Security(get_api_key)
+    role_name: str,
+    acl_type: ACLType,
+    topic: str,
+    api_key: str = Depends(verify_api_key),
 ):
+    role_name = _validate_ident(role_name, "role_name")
+    cleaned_topic = _validate_topic(topic)
     try:
-        logger.debug(f"Removing ACL from role {role_name}: {acl_type=}, {topic=}")
-
-        command = ["removeRoleACL", role_name, str(acl_type.value), topic]
-
-        logger.debug(f"Executing command: {' '.join(command)}")
-
-        success, result = execute_mosquitto_command(command)
+        success, result = await execute_mosquitto_command(
+            ["removeRoleACL", role_name, str(acl_type.value), cleaned_topic]
+        )
         if not success:
-            logger.error(f"Command failed: {result}")
             raise HTTPException(status_code=400, detail=result)
-
         return {"message": f"ACL removed from role {role_name} successfully"}
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.error("Error removing ACL: %s", exc, exc_info=True)
+        raise HTTPException(status_code=500, detail="Failed to remove ACL")
 
-    except Exception as e:
-        logger.error(f"Error removing ACL: {str(e)}", exc_info=True)
-        raise HTTPException(status_code=500, detail=f"Failed to remove ACL: {str(e)}")
 
-
-# Add a health check endpoint
 @app.get("/api/v1/health")
 async def health_check(request: Request):
-    """Health check endpoint"""
     await log_request(request)
     return {
         "status": "healthy",
@@ -1158,6 +832,5 @@ async def health_check(request: Request):
 
 
 if __name__ == "__main__":
-    # Run the application
-    logger.info(f"Starting DynSec API")
-    uvicorn.run(app, host="0.0.0.0", port=1000)
+    logger.info("Starting DynSec API")
+    uvicorn.run(app, host="127.0.0.1", port=1000)
