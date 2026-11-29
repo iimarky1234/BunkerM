@@ -1,13 +1,16 @@
 import { NextRequest, NextResponse } from 'next/server'
-import { findUserByEmail, createUser, stripHash, readUsers } from '@/lib/users'
+import { findUserByEmail, createUser, stripHash, readUsers, needsSetup } from '@/lib/users'
 import { signToken, cookieOptions, COOKIE_NAME } from '@/lib/auth'
+import { CLOUD_CONFIG_FILE } from '@/lib/dataDir'
+import { checkRateLimit, getClientIp } from '@/lib/rateLimit'
 import { readFileSync } from 'fs'
 
-const CONFIG_FILE = '/nextjs/data/bunkerai_config.json'
-
 function readConfig() {
-  try { return JSON.parse(readFileSync(CONFIG_FILE, 'utf-8')) }
-  catch { return {} }
+  try {
+    return JSON.parse(readFileSync(CLOUD_CONFIG_FILE, 'utf-8'))
+  } catch {
+    return {}
+  }
 }
 
 async function syncProfileToCloud(profile: { email: string; country?: string }): Promise<void> {
@@ -26,14 +29,33 @@ async function syncProfileToCloud(profile: { email: string; country?: string }):
 
 export async function POST(request: NextRequest) {
   try {
+    const ip = getClientIp(request.headers)
+    const rl = checkRateLimit('register', ip, 5, 60_000)
+    if (!rl.allowed) {
+      return NextResponse.json(
+        { error: 'Too many registration attempts. Please try again later.' },
+        { status: 429, headers: { 'Retry-After': String(rl.retryAfterSec) } }
+      )
+    }
+
+    if (!needsSetup() && process.env.ALLOW_PUBLIC_REGISTRATION !== 'true') {
+      return NextResponse.json(
+        { error: 'Public registration is disabled. Contact your administrator.' },
+        { status: 403 }
+      )
+    }
+
     const { email, password, firstName, lastName, country } = await request.json()
 
     if (!email || !password || !firstName || !lastName) {
       return NextResponse.json({ error: 'All fields are required' }, { status: 400 })
     }
 
-    if (password.length < 6) {
-      return NextResponse.json({ error: 'Password must be at least 6 characters' }, { status: 400 })
+    if (typeof password !== 'string' || password.length < 10) {
+      return NextResponse.json(
+        { error: 'Password must be at least 10 characters' },
+        { status: 400 }
+      )
     }
 
     const existing = findUserByEmail(email)
@@ -57,6 +79,9 @@ export async function POST(request: NextRequest) {
 
     return response
   } catch (error) {
+    if (error instanceof Error && error.message === 'DUPLICATE_EMAIL') {
+      return NextResponse.json({ error: 'Email already registered' }, { status: 409 })
+    }
     console.error('Register error:', error)
     return NextResponse.json({ error: 'Internal server error' }, { status: 500 })
   }

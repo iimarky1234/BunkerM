@@ -213,10 +213,10 @@ const STEPS: Step[] = [
   {
     id: 'password',
     question: () => 'Create a strong password for your account.',
-    subtext: () => 'At least 6 characters.',
+    subtext: () => 'At least 10 characters.',
     inputType: 'password',
     placeholder: '••••••••',
-    validate: (v) => v.length < 6 ? 'Password must be at least 6 characters.' : null,
+    validate: (v) => v.length < 10 ? 'Password must be at least 10 characters.' : null,
   },
   {
     id: 'confirmPassword',

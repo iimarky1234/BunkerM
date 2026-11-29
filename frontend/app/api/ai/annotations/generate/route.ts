@@ -1,31 +1,31 @@
 import { NextRequest, NextResponse } from 'next/server'
-import { readFileSync } from 'fs'
+import { requireAuth } from '@/lib/serverAuth'
+import { isValidCloudUrl, readCloudConfig } from '@/lib/cloudConfig'
 
 export const dynamic = 'force-dynamic'
 
-const CONFIG_FILE = '/nextjs/data/bunkerai_config.json'
-
-function readConfig() {
-  try { return JSON.parse(readFileSync(CONFIG_FILE, 'utf-8')) }
-  catch { return {} }
-}
-
 export async function POST(request: NextRequest) {
+  const auth = await requireAuth(request)
+  if (auth instanceof NextResponse) return auth
+
   const { topics, payloads } = await request.json()
 
   if (!Array.isArray(topics) || topics.length === 0) {
     return NextResponse.json({ error: 'topics array is required' }, { status: 400 })
   }
 
-  const config = readConfig()
-  if (!config.api_key || !config.cloud_url) {
+  const config = readCloudConfig()
+  const cloud_url = typeof config.cloud_url === 'string' ? config.cloud_url : ''
+  const api_key = typeof config.api_key === 'string' ? config.api_key : ''
+  if (!api_key || !cloud_url || !isValidCloudUrl(cloud_url)) {
     return NextResponse.json({ error: 'BunkerAI Cloud not configured' }, { status: 503 })
   }
 
   try {
-    const resp = await fetch(`${config.cloud_url}/ai/annotate`, { cache: 'no-store',
+    const resp = await fetch(`${cloud_url}/ai/annotate`, {
+      cache: 'no-store',
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'x-api-key': config.api_key },
+      headers: { 'Content-Type': 'application/json', 'x-api-key': api_key },
       body: JSON.stringify({ topics, payloads: payloads ?? {} }),
     })
     const data = await resp.json()

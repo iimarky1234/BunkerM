@@ -1,23 +1,23 @@
-import { NextResponse } from 'next/server'
-import { readFileSync } from 'fs'
+import { NextRequest, NextResponse } from 'next/server'
+import { requireAuth } from '@/lib/serverAuth'
+import { isValidCloudUrl, readCloudConfig } from '@/lib/cloudConfig'
 
 export const dynamic = 'force-dynamic'
 
-const CONFIG_FILE = '/nextjs/data/bunkerai_config.json'
+export async function GET(request: NextRequest) {
+  const auth = await requireAuth(request)
+  if (auth instanceof NextResponse) return auth
 
-function readConfig() {
-  try { return JSON.parse(readFileSync(CONFIG_FILE, 'utf-8')) }
-  catch { return {} }
-}
-
-export async function GET() {
-  const config = readConfig()
-  if (!config.api_key || !config.cloud_url) {
+  const config = readCloudConfig()
+  const cloud_url = typeof config.cloud_url === 'string' ? config.cloud_url : ''
+  const api_key = typeof config.api_key === 'string' ? config.api_key : ''
+  if (!api_key || !cloud_url || !isValidCloudUrl(cloud_url)) {
     return NextResponse.json({ error: 'BunkerAI Cloud not configured' }, { status: 503 })
   }
   try {
-    const resp = await fetch(`${config.cloud_url}/subscription`, { cache: 'no-store',
-      headers: { 'x-api-key': config.api_key },
+    const resp = await fetch(`${cloud_url}/subscription`, {
+      cache: 'no-store',
+      headers: { 'x-api-key': api_key },
     })
     const data = await resp.json()
     return NextResponse.json(data, { status: resp.status })

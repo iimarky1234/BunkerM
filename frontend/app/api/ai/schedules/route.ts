@@ -1,29 +1,34 @@
 import { NextRequest, NextResponse } from 'next/server'
-import { readFileSync } from 'fs'
+import { getApiKey } from '@/lib/apiKey'
+import { requireAuth } from '@/lib/serverAuth'
+import { isValidCloudUrl, readCloudConfig } from '@/lib/cloudConfig'
 
 export const dynamic = 'force-dynamic'
 
 const AGENT_API = 'http://127.0.0.1:1006'
-const API_KEY = process.env.API_KEY ?? 'default_api_key_replace_in_production'
-const CONFIG_FILE = '/nextjs/data/bunkerai_config.json'
 
-function readCloudConfig() {
-  try { return JSON.parse(readFileSync(CONFIG_FILE, 'utf-8')) }
-  catch { return {} }
-}
+export async function GET(request: NextRequest) {
+  const auth = await requireAuth(request)
+  if (auth instanceof NextResponse) return auth
 
-export async function GET() {
   const config = readCloudConfig()
+  const cloud_url = typeof config.cloud_url === 'string' ? config.cloud_url : ''
+  const cloudApiKey = typeof config.api_key === 'string' ? config.api_key : ''
   try {
-    if (config.api_key && config.cloud_url) {
-      const resp = await fetch(`${config.cloud_url}/schedules`, { cache: 'no-store',
-        headers: { 'x-api-key': config.api_key },
+    if (cloudApiKey && cloud_url && isValidCloudUrl(cloud_url)) {
+      const resp = await fetch(`${cloud_url}/schedules`, {
+        cache: 'no-store',
+        headers: { 'x-api-key': cloudApiKey },
       })
       const data = await resp.json()
       return NextResponse.json(data, { status: resp.status })
     }
+    const apiKey = getApiKey()
+    if (!apiKey) {
+      return NextResponse.json({ error: 'API key not configured' }, { status: 503 })
+    }
     const resp = await fetch(`${AGENT_API}/schedules`, {
-      headers: { 'x-api-key': API_KEY },
+      headers: { 'x-api-key': apiKey },
     })
     const data = await resp.json()
     return NextResponse.json(data, { status: resp.status })
@@ -33,21 +38,31 @@ export async function GET() {
 }
 
 export async function POST(request: NextRequest) {
+  const auth = await requireAuth(request)
+  if (auth instanceof NextResponse) return auth
+
   const config = readCloudConfig()
+  const cloud_url = typeof config.cloud_url === 'string' ? config.cloud_url : ''
+  const cloudApiKey = typeof config.api_key === 'string' ? config.api_key : ''
   try {
     const body = await request.json()
-    if (config.api_key && config.cloud_url) {
-      const resp = await fetch(`${config.cloud_url}/schedules`, { cache: 'no-store',
+    if (cloudApiKey && cloud_url && isValidCloudUrl(cloud_url)) {
+      const resp = await fetch(`${cloud_url}/schedules`, {
+        cache: 'no-store',
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'x-api-key': config.api_key },
+        headers: { 'Content-Type': 'application/json', 'x-api-key': cloudApiKey },
         body: JSON.stringify(body),
       })
       const data = await resp.json()
       return NextResponse.json(data, { status: resp.status })
     }
+    const apiKey = getApiKey()
+    if (!apiKey) {
+      return NextResponse.json({ error: 'API key not configured' }, { status: 503 })
+    }
     const resp = await fetch(`${AGENT_API}/schedules`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'x-api-key': API_KEY },
+      headers: { 'Content-Type': 'application/json', 'x-api-key': apiKey },
       body: JSON.stringify(body),
     })
     const data = await resp.json()

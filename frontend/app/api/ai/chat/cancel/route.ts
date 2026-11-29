@@ -1,28 +1,28 @@
-import { NextResponse } from 'next/server'
-import { readFileSync } from 'fs'
+import { NextRequest, NextResponse } from 'next/server'
+import { requireAuth } from '@/lib/serverAuth'
+import { isValidCloudUrl, readCloudConfig } from '@/lib/cloudConfig'
 
 export const dynamic = 'force-dynamic'
 
-const CONFIG_FILE = '/nextjs/data/bunkerai_config.json'
+export async function POST(request: NextRequest) {
+  const auth = await requireAuth(request)
+  if (auth instanceof NextResponse) return auth
 
-function readConfig() {
-  try { return JSON.parse(readFileSync(CONFIG_FILE, 'utf-8')) }
-  catch { return {} }
-}
+  const { pending_id } = await request.json()
+  const config = readCloudConfig()
+  const cloud_url = typeof config.cloud_url === 'string' ? config.cloud_url : ''
+  const api_key = typeof config.api_key === 'string' ? config.api_key : ''
 
-export async function POST(request: Request) {
-  const { pending_id, user_id } = await request.json()
-  const config = readConfig()
-
-  if (!config.api_key || !config.cloud_url) {
+  if (!api_key || !cloud_url || !isValidCloudUrl(cloud_url)) {
     return NextResponse.json({ error: 'BunkerAI Cloud not configured' }, { status: 503 })
   }
 
   try {
-    const resp = await fetch(`${config.cloud_url}/chat/cancel`, { cache: 'no-store',
+    const resp = await fetch(`${cloud_url}/chat/cancel`, {
+      cache: 'no-store',
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'x-api-key': config.api_key },
-      body: JSON.stringify({ pending_id, user_id }),
+      headers: { 'Content-Type': 'application/json', 'x-api-key': api_key },
+      body: JSON.stringify({ pending_id, user_id: auth.user.id }),
     })
     const data = await resp.json()
     return NextResponse.json(data)

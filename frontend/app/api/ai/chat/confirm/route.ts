@@ -1,50 +1,52 @@
-import { NextResponse } from 'next/server'
-import { readFileSync } from 'fs'
+import { NextRequest, NextResponse } from 'next/server'
+import { getApiKey } from '@/lib/apiKey'
+import { requireAuth } from '@/lib/serverAuth'
+import { isValidCloudUrl, readCloudConfig } from '@/lib/cloudConfig'
 
 export const dynamic = 'force-dynamic'
 
-const CONFIG_FILE = '/nextjs/data/bunkerai_config.json'
 const AGENT_API = 'http://127.0.0.1:1006'
-const API_KEY = process.env.API_KEY ?? 'default_api_key_replace_in_production'
 
-function readConfig() {
-  try { return JSON.parse(readFileSync(CONFIG_FILE, 'utf-8')) }
-  catch { return {} }
-}
+export async function POST(request: NextRequest) {
+  const auth = await requireAuth(request)
+  if (auth instanceof NextResponse) return auth
 
-export async function POST(request: Request) {
-  const { pending_id, user_id } = await request.json()
-  const config = readConfig()
+  const { pending_id } = await request.json()
+  const config = readCloudConfig()
+  const cloud_url = typeof config.cloud_url === 'string' ? config.cloud_url : ''
+  const cloudApiKey = typeof config.api_key === 'string' ? config.api_key : ''
 
-  if (!config.api_key || !config.cloud_url) {
+  if (!cloudApiKey || !cloud_url || !isValidCloudUrl(cloud_url)) {
     return NextResponse.json({ error: 'BunkerAI Cloud not configured' }, { status: 503 })
   }
 
   try {
-    const resp = await fetch(`${config.cloud_url}/chat/confirm`, { cache: 'no-store',
+    const resp = await fetch(`${cloud_url}/chat/confirm`, {
+      cache: 'no-store',
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'x-api-key': config.api_key },
-      body: JSON.stringify({ pending_id, user_id }),
+      headers: { 'Content-Type': 'application/json', 'x-api-key': cloudApiKey },
+      body: JSON.stringify({ pending_id, user_id: auth.user.id }),
     })
     const data = await resp.json()
     if (!resp.ok) return NextResponse.json(data, { status: resp.status })
 
-    // Mirror schedule/watcher creation to local agent-api so the Agents page shows them.
-    // The cloud creates the record for APScheduler execution; local agent-api is the UI source of truth.
-    if (data.action_type === 'schedule' && data.job) {
-      fetch(`${AGENT_API}/schedules`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'x-api-key': API_KEY },
-        body: JSON.stringify(data.job),
-      }).catch(() => {}) // fire-and-forget; non-critical
-    }
+    const internalApiKey = getApiKey()
+    if (internalApiKey) {
+      if (data.action_type === 'schedule' && data.job) {
+        fetch(`${AGENT_API}/schedules`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'x-api-key': internalApiKey },
+          body: JSON.stringify(data.job),
+        }).catch(() => {})
+      }
 
-    if (data.action_type === 'watcher' && data.watcher) {
-      fetch(`${AGENT_API}/watchers`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'x-api-key': API_KEY },
-        body: JSON.stringify(data.watcher),
-      }).catch(() => {}) // fire-and-forget; non-critical
+      if (data.action_type === 'watcher' && data.watcher) {
+        fetch(`${AGENT_API}/watchers`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'x-api-key': internalApiKey },
+          body: JSON.stringify(data.watcher),
+        }).catch(() => {})
+      }
     }
 
     return NextResponse.json(data)

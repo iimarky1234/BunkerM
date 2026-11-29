@@ -1,17 +1,14 @@
-import { NextResponse } from 'next/server'
-import { readFileSync, writeFileSync } from 'fs'
-
-const CONFIG_FILE = '/nextjs/data/bunkerai_config.json'
-
-function readConfig(): Record<string, string> {
-  try { return JSON.parse(readFileSync(CONFIG_FILE, 'utf-8')) }
-  catch { return {} }
-}
+import { NextRequest, NextResponse } from 'next/server'
+import { requireAdmin } from '@/lib/serverAuth'
+import { readCloudConfig, writeCloudConfig } from '@/lib/cloudConfig'
 
 /** Called by the UI after a successful Slack OAuth redirect to persist the connected status. */
-export async function POST() {
-  const config = readConfig()
+export async function POST(request: NextRequest) {
+  const auth = await requireAdmin(request)
+  if (auth instanceof NextResponse) return auth
+
+  const config = readCloudConfig()
   config.slack_connected = 'true'
-  writeFileSync(CONFIG_FILE, JSON.stringify(config, null, 2), { mode: 0o600 })
+  writeCloudConfig(config)
   return NextResponse.json({ ok: true })
 }

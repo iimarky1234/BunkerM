@@ -1,23 +1,21 @@
-import { NextResponse } from 'next/server'
-import { readFileSync } from 'fs'
+import { NextRequest, NextResponse } from 'next/server'
+import { requireAuth } from '@/lib/serverAuth'
+import { isValidCloudUrl, readCloudConfig } from '@/lib/cloudConfig'
 
 export const dynamic = 'force-dynamic'
 
-const CONFIG_FILE = '/nextjs/data/bunkerai_config.json'
+export async function GET(request: NextRequest) {
+  const auth = await requireAuth(request)
+  if (auth instanceof NextResponse) return auth
 
-function readConfig() {
-  try { return JSON.parse(readFileSync(CONFIG_FILE, 'utf-8')) }
-  catch { return {} }
-}
-
-export async function GET() {
-  const config = readConfig()
-  if (!config.cloud_url) {
+  const config = readCloudConfig()
+  const cloud_url = typeof config.cloud_url === 'string' ? config.cloud_url : ''
+  if (!cloud_url || !isValidCloudUrl(cloud_url)) {
     return NextResponse.json({ error: 'BunkerM Cloud not configured' }, { status: 503 })
   }
 
   try {
-    const resp = await fetch(`${config.cloud_url}/billing/bundles`, { cache: 'no-store' })
+    const resp = await fetch(`${cloud_url}/billing/bundles`, { cache: 'no-store' })
     const data = await resp.json()
     return NextResponse.json(data, { status: resp.status })
   } catch {

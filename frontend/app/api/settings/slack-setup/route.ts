@@ -1,17 +1,15 @@
-import { NextResponse } from 'next/server'
-import { readFileSync, writeFileSync } from 'fs'
+import { NextRequest, NextResponse } from 'next/server'
+import { requireAdmin } from '@/lib/serverAuth'
+import { isValidCloudUrl, readCloudConfig, writeCloudConfig } from '@/lib/cloudConfig'
 
-const CONFIG_FILE = '/nextjs/data/bunkerai_config.json'
+export async function DELETE(request: NextRequest) {
+  const auth = await requireAdmin(request)
+  if (auth instanceof NextResponse) return auth
 
-function readConfig(): Record<string, string> {
-  try { return JSON.parse(readFileSync(CONFIG_FILE, 'utf-8')) }
-  catch { return {} }
-}
-
-export async function DELETE() {
-  const config = readConfig()
-  const { cloud_url, api_key } = config
-  if (!cloud_url || !api_key) {
+  const config = readCloudConfig()
+  const cloud_url = typeof config.cloud_url === 'string' ? config.cloud_url : ''
+  const api_key = typeof config.api_key === 'string' ? config.api_key : ''
+  if (!cloud_url || !api_key || !isValidCloudUrl(cloud_url)) {
     return NextResponse.json({ error: 'BunkerM Cloud not configured' }, { status: 400 })
   }
 
@@ -22,14 +20,20 @@ export async function DELETE() {
     })
     if (!res.ok && res.status !== 404) {
       const text = await res.text()
-      return NextResponse.json({ error: `Cloud API error (${res.status}): ${text}` }, { status: 502 })
+      return NextResponse.json(
+        { error: `Cloud API error (${res.status}): ${text}` },
+        { status: 502 }
+      )
     }
   } catch (err: unknown) {
     const msg = err instanceof Error ? err.message : String(err)
-    return NextResponse.json({ error: `Could not reach bunkerai-cloud: ${msg}` }, { status: 502 })
+    return NextResponse.json(
+      { error: `Could not reach bunkerai-cloud: ${msg}` },
+      { status: 502 }
+    )
   }
 
   delete config.slack_connected
-  writeFileSync(CONFIG_FILE, JSON.stringify(config, null, 2), { mode: 0o600 })
+  writeCloudConfig(config)
   return NextResponse.json({ ok: true })
 }

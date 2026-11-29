@@ -1,8 +1,9 @@
-import { NextResponse } from 'next/server'
+import { NextRequest, NextResponse } from 'next/server'
+import { requireAdmin } from '@/lib/serverAuth'
 
 export const dynamic = 'force-dynamic'
 
-// Cache EUR→USD rate for 6 hours
+// Cache EUR->USD rate for 6 hours
 let _cachedRate: number | null = null
 let _cacheExpiry = 0
 
@@ -21,12 +22,17 @@ async function fetchEurToUsdRate(): Promise<number> {
         return rate
       }
     }
-  } catch { /* ignore */ }
+  } catch {
+    /* ignore */
+  }
 
   return _cachedRate ?? 1.09
 }
 
-export async function GET() {
+export async function GET(request: NextRequest) {
+  const auth = await requireAdmin(request)
+  if (auth instanceof NextResponse) return auth
+
   const rate = await fetchEurToUsdRate()
   return NextResponse.json({ eur_to_usd: rate })
 }

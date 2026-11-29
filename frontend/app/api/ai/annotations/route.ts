@@ -1,9 +1,12 @@
 import { NextRequest, NextResponse } from 'next/server'
-import { readFile, writeFile } from 'fs/promises'
+import { readFile } from 'fs/promises'
+import { ANNOTATIONS_FILE, atomicWriteFileSync } from '@/lib/dataDir'
+import { requireAuth } from '@/lib/serverAuth'
 
-const ANNOTATIONS_FILE = '/nextjs/data/topic_annotations.json'
+export async function GET(request: NextRequest) {
+  const auth = await requireAuth(request)
+  if (auth instanceof NextResponse) return auth
 
-export async function GET() {
   try {
     const raw = await readFile(ANNOTATIONS_FILE, 'utf-8')
     return NextResponse.json(JSON.parse(raw))
@@ -13,7 +16,10 @@ export async function GET() {
 }
 
 export async function POST(request: NextRequest) {
+  const auth = await requireAuth(request)
+  if (auth instanceof NextResponse) return auth
+
   const annotations = await request.json()
-  await writeFile(ANNOTATIONS_FILE, JSON.stringify(annotations, null, 2), 'utf-8')
+  atomicWriteFileSync(ANNOTATIONS_FILE, JSON.stringify(annotations, null, 2), 0o600)
   return NextResponse.json({ ok: true })
 }

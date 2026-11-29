@@ -6,7 +6,7 @@ import { useForm } from 'react-hook-form'
 import { zodResolver } from '@hookform/resolvers/zod'
 import { z } from 'zod'
 import Image from 'next/image'
-import { Loader2, Mail, CheckCircle, ExternalLink } from 'lucide-react'
+import { Loader2, Mail, CheckCircle } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
@@ -17,14 +17,9 @@ const schema = z.object({
 })
 type FormData = z.infer<typeof schema>
 
-type Result = {
-  method: 'connector' | 'link' | 'none'
-  resetUrl?: string
-}
-
 export default function ForgotPasswordPage() {
   const [isLoading, setIsLoading] = useState(false)
-  const [result, setResult] = useState<Result | null>(null)
+  const [submitted, setSubmitted] = useState(false)
   const [error, setError] = useState<string | null>(null)
 
   const { register, handleSubmit, formState: { errors } } = useForm<FormData>({
@@ -44,7 +39,7 @@ export default function ForgotPasswordPage() {
       if (!res.ok) {
         setError(json.error || 'Something went wrong')
       } else {
-        setResult(json)
+        setSubmitted(true)
       }
     } catch {
       setError('Network error. Please try again.')
@@ -68,46 +63,18 @@ export default function ForgotPasswordPage() {
           <CardHeader>
             <CardTitle>Forgot password?</CardTitle>
             <CardDescription>
-              Enter your email and we&apos;ll send a reset link via your connected Telegram bot.
-              If no connector is set up, the link will be shown directly.
+              Enter your email to send a reset link via your connected Telegram bot, or inspect the server container logs if no connector is configured.
             </CardDescription>
           </CardHeader>
           <CardContent>
-            {result ? (
+            {submitted ? (
               <div className="space-y-4">
-                {result.method === 'none' && (
-                  <div className="flex items-start gap-3 p-4 bg-muted rounded-lg">
-                    <CheckCircle className="h-5 w-5 text-muted-foreground shrink-0 mt-0.5" />
-                    <p className="text-sm text-muted-foreground">
-                      If an account with that email exists, a reset link has been sent.
-                    </p>
-                  </div>
-                )}
-                {result.method === 'connector' && (
-                  <div className="flex items-start gap-3 p-4 bg-green-50 dark:bg-green-950 rounded-lg border border-green-200 dark:border-green-800">
-                    <CheckCircle className="h-5 w-5 text-green-600 shrink-0 mt-0.5" />
-                    <p className="text-sm text-green-700 dark:text-green-300">
-                      A reset link has been sent to your Telegram bot. Check your Telegram messages and click the link within 15 minutes.
-                    </p>
-                  </div>
-                )}
-                {result.method === 'link' && result.resetUrl && (
-                  <div className="space-y-3">
-                    <div className="flex items-start gap-3 p-4 bg-amber-50 dark:bg-amber-950 rounded-lg border border-amber-200 dark:border-amber-800">
-                      <CheckCircle className="h-5 w-5 text-amber-600 shrink-0 mt-0.5" />
-                      <p className="text-sm text-amber-700 dark:text-amber-300">
-                        No connector configured. Use the link below to reset your password. It expires in 15 minutes.
-                      </p>
-                    </div>
-                    <a
-                      href={result.resetUrl}
-                      className="flex items-center gap-2 text-sm text-primary hover:underline break-all"
-                    >
-                      <ExternalLink className="h-4 w-4 shrink-0" />
-                      {result.resetUrl}
-                    </a>
-                  </div>
-                )}
+                <div className="flex items-start gap-3 p-4 bg-muted rounded-lg">
+                  <CheckCircle className="h-5 w-5 text-green-600 shrink-0 mt-0.5" />
+                  <p className="text-sm text-muted-foreground">
+                    If an account with that email exists, a password reset link has been sent to your Telegram bot or written to the BunkerM container logs (valid 15 minutes).
+                  </p>
+                </div>
                 <div className="pt-2">
                   <Link href="/login">
                     <Button variant="outline" className="w-full">Back to sign in</Button>

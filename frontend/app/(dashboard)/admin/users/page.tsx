@@ -46,7 +46,7 @@ function CreateUserDialog({ open, onClose, onCreated }: { open: boolean; onClose
     if (!form.firstName || !form.lastName || !form.email || !form.password) {
       toast.error('All fields are required'); return
     }
-    if (form.password.length < 6) { toast.error('Password must be at least 6 characters'); return }
+    if (form.password.length < 10) { toast.error('Password must be at least 10 characters'); return }
     setIsLoading(true)
     try {
       const res = await adminApi.createUser(form)
@@ -80,7 +80,7 @@ function CreateUserDialog({ open, onClose, onCreated }: { open: boolean; onClose
           </div>
           <div className="space-y-1">
             <Label>Password</Label>
-            <Input type="password" value={form.password} onChange={(e) => setForm({ ...form, password: e.target.value })} placeholder="Min. 6 characters" />
+            <Input type="password" value={form.password} onChange={(e) => setForm({ ...form, password: e.target.value })} placeholder="Min. 10 characters" />
           </div>
           <DialogFooter>
             <Button type="button" variant="outline" onClick={onClose}>Cancel</Button>

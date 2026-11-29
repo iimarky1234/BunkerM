@@ -1,12 +1,15 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { findUserByEmail, generateRecoveryToken } from '@/lib/users'
+import { CLOUD_CONFIG_FILE } from '@/lib/dataDir'
+import { checkRateLimit, getClientIp } from '@/lib/rateLimit'
 import { readFileSync } from 'fs'
 
-const CONFIG_FILE = '/nextjs/data/bunkerai_config.json'
-
 function readConfig() {
-  try { return JSON.parse(readFileSync(CONFIG_FILE, 'utf-8')) }
-  catch { return {} }
+  try {
+    return JSON.parse(readFileSync(CLOUD_CONFIG_FILE, 'utf-8'))
+  } catch {
+    return {}
+  }
 }
 
 async function tryTelegramNotify(resetUrl: string): Promise<boolean> {
@@ -14,19 +17,16 @@ async function tryTelegramNotify(resetUrl: string): Promise<boolean> {
   if (!config.cloud_url || !config.api_key) return false
 
   try {
-    const resp = await fetch(
-      `${config.cloud_url}/tenant/notify`,
-      {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'x-api-key': config.api_key,
-        },
-        body: JSON.stringify({
-          text: `BunkerM password reset requested.\n\nClick the link below to set a new password (valid 15 minutes):\n${resetUrl}`,
-        }),
-      }
-    )
+    const resp = await fetch(`${config.cloud_url}/tenant/notify`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-api-key': config.api_key,
+      },
+      body: JSON.stringify({
+        text: `BunkerM password reset requested.\n\nClick the link below to set a new password (valid 15 minutes):\n${resetUrl}`,
+      }),
+    })
     return resp.ok
   } catch {
     return false
@@ -34,31 +34,45 @@ async function tryTelegramNotify(resetUrl: string): Promise<boolean> {
 }
 
 export async function POST(request: NextRequest) {
-  const { email } = await request.json()
+  const ip = getClientIp(request.headers)
+  const rl = checkRateLimit('forgot-password', ip, 5, 60_000)
+  if (!rl.allowed) {
+    return NextResponse.json(
+      { error: 'Too many requests. Please try again later.' },
+      { status: 429, headers: { 'Retry-After': String(rl.retryAfterSec) } }
+    )
+  }
+
+  let email = ''
+  try {
+    const body = await request.json()
+    email = typeof body?.email === 'string' ? body.email.trim() : ''
+  } catch {
+    return NextResponse.json({ error: 'Invalid request body' }, { status: 400 })
+  }
+
   if (!email) {
     return NextResponse.json({ error: 'Email is required' }, { status: 400 })
   }
 
   const user = findUserByEmail(email)
-  // Always respond with the same message to prevent user enumeration
-  if (!user) {
-    return NextResponse.json({ ok: true, method: 'none' })
+  if (user) {
+    const token = await generateRecoveryToken(user.id)
+    const baseUrl = (process.env.FRONTEND_URL || 'http://localhost:2000').replace(/\/+$/, '')
+    const resetUrl = `${baseUrl}/reset-password?token=${token}`
+
+    const sentViaConnector = await tryTelegramNotify(resetUrl)
+    if (!sentViaConnector) {
+      // Never return recovery tokens in HTTP responses; log to container stdout for local admin access.
+      console.info(
+        `[BunkerM Password Recovery] One-time reset link for ${user.email} (valid 15m): ${resetUrl}`
+      )
+    }
   }
-
-  const token = generateRecoveryToken(user.id)
-
-  // Build the reset URL from the request origin
-  const origin = request.headers.get('origin') || `http://${request.headers.get('host')}`
-  const resetUrl = `${origin}/reset-password?token=${token}`
-
-  // Try to deliver via Telegram/connector if configured
-  const sentViaConnector = await tryTelegramNotify(resetUrl)
 
   return NextResponse.json({
     ok: true,
-    method: sentViaConnector ? 'connector' : 'link',
-    // Return the URL directly if no connector is configured — the person
-    // is presumably at the server or being helped by an admin
-    resetUrl: sentViaConnector ? undefined : resetUrl,
+    message:
+      'If an account with that email exists, recovery instructions have been sent via Telegram or logged to the server console.',
   })
 }
