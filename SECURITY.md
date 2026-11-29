@@ -6,8 +6,8 @@ The following versions of BunkerM are currently supported with security updates:
 
 | Version | Supported          |
 | ------- | ------------------ |
-| 1.1.x   | :white_check_mark: |
-| 1.0.x   | :white_check_mark: |
+| 2.x     | :white_check_mark: |
+| 1.x     | :x:                |
 | < 1.0   | :x:                |
 
 ## Reporting a Vulnerability
@@ -30,12 +30,9 @@ I take the security of BunkerM seriously. If you believe you've found a security
 - **Resolution Timeframe**: My goal is to resolve critical vulnerabilities within 14 days of verification.
 - **Credit**: With your permission, I will credit you for the discovery in the release notes.
 
-### Security Features
+### Security Architecture & Hardening
 
-BunkerM includes several security features to protect your MQTT broker:
-
-- API Key authentication for all management endpoints
-- HTTPS/TLS encryption for the web interface
-- Integration with Mosquitto's Dynamic Security for access control
-- Configuration options to disable anonymous access
-
+- **Single ingress BFF proxy**: All external web & API requests terminate at Nginx on port `2000` and flow through the Next.js server, which enforces HttpOnly session verification (`AUTH_SECRET` HMAC-SHA256 + `tokenVersion` revocation) and admin RBAC before forwarding requests to internal `127.0.0.1` backend services with `X-API-Key`.
+- **No default/fallback runtime secrets**: `start.sh` generates strong cryptographic secrets in `/nextjs/data/.auth_secret` and `/nextjs/data/.api_key` (`0600`) when explicit environment secrets are not provided.
+- **Dynamic Security & Mosquitto hardening**: Anonymous MQTT access is disabled by default (`allow_anonymous false`), all default dynsec ACLs deny access unless granted explicitly, `mosquitto.conf` updates validate listener/directive allowlists, and `MQTT_PASSWORD` can initialize the `bunker` dynsec admin hash on first run.
+- **Credential rotation**: Always rotate `AUTH_SECRET`, `API_KEY`, `MQTT_PASSWORD`, and any cloud bridge certificates before deploying a fork or after exposing secrets in git history.

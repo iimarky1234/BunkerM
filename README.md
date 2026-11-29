@@ -112,7 +112,7 @@ Open **http://localhost:2000** and set up your first Admin account.
 | `1900` | MQTT broker |
 | `2000` | Web UI |
 
-**Default MQTT credentials:** username `bunker` / password `bunker`
+**Initial MQTT credentials:** username `bunker` (set `MQTT_PASSWORD` on first container launch to customize the initial dynamic-security admin password; see `.env.example`).
 
 ---
 
@@ -122,9 +122,11 @@ Open **http://localhost:2000** and set up your first Admin account.
 docker run -d \
   -p 1900:1900 \
   -p 2000:2000 \
+  -e MQTT_PASSWORD="<STRONG_MQTT_PASSWORD>" \
+  -v next_data:/nextjs/data \
   -v mosquitto_data:/var/lib/mosquitto \
   -v mosquitto_conf:/etc/mosquitto \
-  -v auth_data:/data \
+  -v history_data:/var/lib/history \
   bunkeriot/bunkerm:latest
 ```
 
@@ -137,6 +139,12 @@ docker run -d \
   -p 1900:1900 \
   -p 2000:2000 \
   -e HOST_ADDRESS=<YOUR_IP_OR_DOMAIN> \
+  -e COOKIE_SECURE=true \
+  -e MQTT_PASSWORD="<STRONG_MQTT_PASSWORD>" \
+  -v next_data:/nextjs/data \
+  -v mosquitto_data:/var/lib/mosquitto \
+  -v mosquitto_conf:/etc/mosquitto \
+  -v history_data:/var/lib/history \
   bunkeriot/bunkerm:latest
 ```
 
@@ -152,18 +160,22 @@ services:
       - "1900:1900"
       - "2000:2000"
     volumes:
+      - next_data:/nextjs/data
       - mosquitto_data:/var/lib/mosquitto
       - mosquitto_conf:/etc/mosquitto
-      - auth_data:/data
+      - history_data:/var/lib/history
     environment:
       - HOST_ADDRESS=localhost          # change to your IP/domain for remote access
+      - MQTT_PASSWORD=${MQTT_PASSWORD:-}
+      # - COOKIE_SECURE=true            # enable when terminating HTTPS in front
       # - BUNKERAI_API_KEY=bkai_...     # optional: connect to BunkerAI
     restart: unless-stopped
 
 volumes:
+  next_data:
   mosquitto_data:
   mosquitto_conf:
-  auth_data:
+  history_data:
 ```
 
 ---

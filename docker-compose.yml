@@ -1,5 +1,3 @@
-version: '3.8'
-
 services:
   bunkerm:
     image: bunkeriot/bunkerm:latest
@@ -7,33 +5,35 @@ services:
       - "1900:1900"  # MQTT broker
       - "2000:2000"  # Web UI
     volumes:
-      - next_data:/nextjs/data          # Persistent: user accounts & app data
-      - mosquitto_data:/var/lib/mosquitto  # Persistent: broker clients & ACLs
+      - next_data:/nextjs/data             # Persistent: user accounts, .auth_secret, .api_key
+      - mosquitto_data:/var/lib/mosquitto  # Persistent: broker clients, ACLs & anomaly DB
+      - mosquitto_conf:/etc/mosquitto      # Persistent: mosquitto.conf & bridges
       - history_data:/var/lib/history      # Persistent: message history (SQLite)
     environment:
       # ── MQTT broker ─────────────────────────────────────────────────────────
       - MQTT_BROKER=localhost
       - MQTT_PORT=1900
       - MQTT_USERNAME=${MQTT_USERNAME:-bunker}
-      - MQTT_PASSWORD=${MQTT_PASSWORD:-bunker}
-      # ── Security — CHANGE THESE in production ───────────────────────────────
-      - JWT_SECRET=${JWT_SECRET:-default_jwt_secret_replace_in_production}
-      - API_KEY=${API_KEY:-default_api_key_replace_in_production}
-      - AUTH_SECRET=${AUTH_SECRET:-bunkerm-secret-please-change-in-production}
+      - MQTT_PASSWORD=${MQTT_PASSWORD:-}
+      # ── Security ────────────────────────────────────────────────────────────
+      # Leave API_KEY and AUTH_SECRET blank to let start.sh auto-generate
+      # strong persistent secrets in /nextjs/data/ on first startup.
+      - API_KEY=${API_KEY:-}
+      - AUTH_SECRET=${AUTH_SECRET:-}
       # Set COOKIE_SECURE=true ONLY when running behind HTTPS.
       # Leaving it unset (default false) is correct for plain HTTP deployments.
       - COOKIE_SECURE=${COOKIE_SECURE:-false}
+      # Comma-separated reverse proxy IPs allowed to supply X-Forwarded-For / X-Real-IP
+      - TRUSTED_PROXY_IPS=${TRUSTED_PROXY_IPS:-127.0.0.1,::1}
       # ── App settings ────────────────────────────────────────────────────────
-      - FRONTEND_URL=http://localhost:2000
-      - ALLOWED_ORIGINS=*
-      - ALLOWED_HOSTS=*
-      - RATE_LIMIT_PER_MINUTE=100
+      - FRONTEND_URL=${FRONTEND_URL:-http://localhost:2000}
+      - RATE_LIMIT_PER_MINUTE=${RATE_LIMIT_PER_MINUTE:-100}
       # ── Logging ─────────────────────────────────────────────────────────────
-      - LOG_LEVEL=INFO
+      - LOG_LEVEL=${LOG_LEVEL:-INFO}
       - API_LOG_FILE=/var/log/api/api_activity.log
       - BROKER_LOG_PATH=/var/log/mosquitto/mosquitto.log
       - CLIENT_LOG_PATH=/var/log/api/api_activity.log
-      # ── Internal paths (baked into image — do not change) ───────────────────
+      # ── Internal paths ──────────────────────────────────────────────────────
       - DYNSEC_PATH=/var/lib/mosquitto/dynamic-security.json
       - MAX_UPLOAD_SIZE=10485760
       - SSL_CERT_PATH=/app/certs/cert.pem
@@ -46,16 +46,18 @@ services:
       - "host.docker.internal:host-gateway"
     restart: unless-stopped
     healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:2000/api/auth/me"]
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:2000/api/health"]
       interval: 30s
-      timeout: 10s
+      timeout: 5s
       retries: 3
-      start_period: 20s
+      start_period: 25s
 
 volumes:
   next_data:
     driver: local
   mosquitto_data:
+    driver: local
+  mosquitto_conf:
     driver: local
   history_data:
     driver: local
